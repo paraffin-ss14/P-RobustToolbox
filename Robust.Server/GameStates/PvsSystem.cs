@@ -368,7 +368,7 @@ internal sealed partial class PvsSystem : EntitySystem
 
         // After processing the entity's viewers, we set actual, budget limits.
         // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
-        if (session.Channel is { } channel)
+        if (session.Channel is { } channel and not DummyChannel)
         {
             (session.Budget.NewLimit, session.Budget.EnterLimit) = _netConfigManager.GetClientCVars(
                 channel, CVars.NetPVSEntityBudget, CVars.NetPVSEntityEnterBudget);

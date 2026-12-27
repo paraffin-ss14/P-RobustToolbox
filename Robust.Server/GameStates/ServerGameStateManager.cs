@@ -81,6 +81,7 @@ namespace Robust.Server.GameStates
                 }
             }
 
+            _inGame.AddRange(_pvs.Observers);
             _pvs.SendGameStates(CollectionsMarshal.AsSpan(_inGame));
         }
 

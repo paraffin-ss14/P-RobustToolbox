@@ -15,8 +15,20 @@ pub struct Edge {
     cost: f32,
 }
 
-const LIMIT: usize = 512;
-const EDGES: usize = 8192;
+const LIMIT: usize = 4096;
+const EDGES: usize = 65536;
+const EXPANSIONS: usize = 512; // SS14 NodeLimit, independent of graph size
+
+#[derive(Default)]
+struct Scratch {
+    prev: Vec<usize>,
+    cost: Vec<f32>,
+    heap: Vec<(f32, usize)>,
+}
+
+thread_local! {
+    static WORK: std::cell::RefCell<Scratch> = Default::default();
+}
 
 // Same tie rule as the managed frontier: don't swap equal keys on insertion,
 // and prefer the left child when both children have the same score.
@@ -75,65 +87,69 @@ fn search(
     {
         return -1;
     }
-    let mut prev = [usize::MAX; LIMIT];
-    let mut cost = [f32::INFINITY; LIMIT];
-    let mut heap = Vec::with_capacity(nodes.len());
-    cost[start] = 0.0;
-    push(&mut heap, (0.0, start));
-    for _ in 0..LIMIT {
-        if heap.is_empty() {
-            return 0;
-        }
-        let current = pop(&mut heap);
-        let dx = nodes[current].x - target[0];
-        let dy = nodes[current].y - target[1];
-        if current == goal || (target[2] > 0. && (dx * dx + dy * dy).sqrt() <= target[2]) {
-            let mut at = current;
-            for k in 0..nodes.len() {
-                output[k] = at as u32;
-                if at == start {
-                    output[..=k].reverse();
-                    return (k + 1) as i32;
+    WORK.with_borrow_mut(|Scratch { prev, cost, heap }| {
+        prev.clear();
+        prev.resize(nodes.len(), usize::MAX);
+        cost.clear();
+        cost.resize(nodes.len(), f32::INFINITY);
+        heap.clear();
+        cost[start] = 0.0;
+        push(heap, (0.0, start));
+        for _ in 0..EXPANSIONS {
+            if heap.is_empty() {
+                return 0;
+            }
+            let current = pop(heap);
+            let dx = nodes[current].x - target[0];
+            let dy = nodes[current].y - target[1];
+            if current == goal || (target[2] > 0. && (dx * dx + dy * dy).sqrt() <= target[2]) {
+                let mut at = current;
+                for k in 0..nodes.len() {
+                    output[k] = at as u32;
+                    if at == start {
+                        output[..=k].reverse();
+                        return (k + 1) as i32;
+                    }
+                    at = prev[at];
+                    if at >= nodes.len() {
+                        return -1;
+                    }
                 }
-                at = prev[at];
-                if at >= nodes.len() {
+                return -1;
+            }
+            if nodes[current].end & BOUNDARY != 0 {
+                return -1;
+            }
+            let first = if current == 0 {
+                0
+            } else {
+                (nodes[current - 1].end & !BOUNDARY) as usize
+            };
+            let Some(row) = edges.get(first..nodes[current].end as usize) else {
+                return -1;
+            };
+            for edge in row {
+                let n = edge.to as usize;
+                if n >= nodes.len() || !edge.cost.is_finite() || edge.cost <= 0.0 {
                     return -1;
                 }
+                let g = cost[current] + edge.cost;
+                if g >= cost[n] {
+                    continue;
+                }
+                let dx = (nodes[goal].x - nodes[n].x).abs();
+                let dy = (nodes[goal].y - nodes[n].y).abs();
+                let score = g + (dx + dy + (1.41_f32 - 2.0) * dx.min(dy)) * 1.001;
+                if !score.is_finite() || heap.len() >= EDGES {
+                    return -1;
+                }
+                cost[n] = g;
+                prev[n] = current;
+                push(heap, (score, n));
             }
-            return -1;
         }
-        if nodes[current].end & BOUNDARY != 0 {
-            return -1;
-        }
-        let first = if current == 0 {
-            0
-        } else {
-            (nodes[current - 1].end & !BOUNDARY) as usize
-        };
-        let Some(row) = edges.get(first..nodes[current].end as usize) else {
-            return -1;
-        };
-        for edge in row {
-            let n = edge.to as usize;
-            if n >= nodes.len() || !edge.cost.is_finite() || edge.cost <= 0.0 {
-                return -1;
-            }
-            let g = cost[current] + edge.cost;
-            if g >= cost[n] {
-                continue;
-            }
-            let dx = (nodes[goal].x - nodes[n].x).abs();
-            let dy = (nodes[goal].y - nodes[n].y).abs();
-            let score = g + (dx + dy + (1.41_f32 - 2.0) * dx.min(dy)) * 1.001;
-            if !score.is_finite() || heap.len() >= EDGES {
-                return -1;
-            }
-            cost[n] = g;
-            prev[n] = current;
-            push(&mut heap, (score, n));
-        }
-    }
-    -1
+        -1
+    })
 }
 
 /// # Safety
@@ -241,9 +257,103 @@ pub unsafe extern "C" fn p_share_v1(
     0
 }
 
+/// # Safety
+/// Caller provides rows of 2*n input floats, one divisor per row, n heat
+/// coefficients and disjoint output storage for rows of 2*n+4 floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn p_share_batch_v1(
+    input: *const f32,
+    heat: *const f32,
+    divisors: *const i32,
+    n: usize,
+    count: usize,
+    min: f32,
+    output: *mut f32,
+) -> i32 {
+    if n == 0
+        || n > 64
+        || count == 0
+        || count > 256
+        || input.is_null()
+        || !input.is_aligned()
+        || divisors.is_null()
+        || !divisors.is_aligned()
+        || output.is_null()
+        || !output.is_aligned()
+    {
+        return -1;
+    }
+    for i in 0..count {
+        unsafe {
+            let a = input.add(2 * n * i);
+            // Calculate both mutable results. C# commits only writable sides.
+            if p_share_v1(
+                a,
+                a.add(n),
+                heat,
+                n,
+                *divisors.add(i),
+                min,
+                4,
+                output.add((2 * n + 4) * i),
+            ) != 0
+            {
+                return -1;
+            }
+        }
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn large_sparse_snapshot_and_budget() {
+        let nodes: Vec<_> = (0..4096)
+            .map(|i| Node {
+                x: i as f32,
+                y: 0.,
+                end: (i + 1).min(4095),
+            })
+            .collect();
+        let edges: Vec<_> = (1..4096).map(|to| Edge { to, cost: 1. }).collect();
+        let mut path = vec![0; 4096];
+        assert_eq!(astar(&nodes, &edges, 3900, 4095, &mut path), 196);
+        assert_eq!(path[195], 4095);
+        assert_eq!(astar(&nodes, &edges, 0, 4095, &mut path), -1);
+    }
+    #[test]
+    fn independent_pairs_different_divisors() {
+        let mut dst = [0.; 12];
+        unsafe {
+            assert_eq!(
+                p_share_batch_v1(
+                    [10., 0., 0., 8.].as_ptr(),
+                    [3.].as_ptr(),
+                    [2, 4].as_ptr(),
+                    1,
+                    2,
+                    0.,
+                    dst.as_mut_ptr()
+                ),
+                0
+            );
+            assert_eq!(dst, [5., 5., 5., 5., 15., 0., 2., 6., -2., 2., 0., 6.]);
+            assert_eq!(
+                p_share_batch_v1(
+                    [0.].as_ptr(),
+                    [0.].as_ptr(),
+                    [1].as_ptr(),
+                    1,
+                    257,
+                    0.,
+                    dst.as_mut_ptr()
+                ),
+                -1
+            );
+        }
+    }
     #[test]
     fn cheaper_detour_and_directed_dead_end() {
         let ns = [

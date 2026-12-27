@@ -9,6 +9,13 @@ static class ServerBatchScenarios
     {
         if (ServerBatch.Native)
         {
+            var window = new ServerBatch.GasWindow(1);
+            for (var i=0; i<128; i++) window.Add([8f], [0f], 4);
+            window.Compute([2f], .0001f, true);
+            float[] lhsGas = [8f], rhsGas = [0f];
+            check(window.TryCommit(127,lhsGas,rhsGas,4,false,false,true,out var flow) &&
+                flow == new ServerBatch.Flux(2,2,4,0) && lhsGas[0] == 6 && rhsGas[0] == 2, "independent gas regions");
+            check(!window.TryCommit(126,lhsGas,rhsGas,4,false,false,true,out _), "reject stale gas");
             Span<int> route = stackalloc int[3];
             var count = ServerBatch.FindPath([new(0,0,2),new(1,0,3),new(2,0,3)],
                 [new(2,11),new(1,1),new(2,1)],0,2,route);

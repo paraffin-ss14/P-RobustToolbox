@@ -18,6 +18,7 @@ internal sealed partial class PvsSystem
     [Dependency] private IRobustSerializer _serializer = default!;
     private readonly ParallelOptions _serializeOptions = new();
     private Action<int>? _serializeSession;
+    private volatile int _initialStateCapacity;
 
     /// <summary>
     /// Get and serialize <see cref="GameState"/> objects for each player. Compressing & sending the states is done later.
@@ -115,12 +116,19 @@ internal sealed partial class PvsSystem
             DebugTools.AssertEqual(data.StateStream, null);
 
             // Only publish complete states to the send job.
-            if (data.Session.Channel is not DummyChannel)
+            if (data.Session.Channel is not DummyChannel || Observers.Count > 0)
             {
                 var buffer = data.GetStateBuffer();
+                // When many players join together, the first few serializations
+                // give a size hint. Do not copy or reuse another player's bytes.
+                var initial = data.FromTick == GameTick.Zero && _sessions.Length >= 8;
+                if (initial && buffer.Capacity == 0)
+                    buffer.Capacity = _initialStateCapacity;
                 if (start != 0)
                     start = Stopwatch.GetTimestamp();
                 _serializer.SerializeDirect(buffer, state);
+                if (initial)
+                    _initialStateCapacity = (int)Math.Min(2 * 1024 * 1024, buffer.Length + buffer.Length / 8);
                 if (start != 0)
                     EncodeTime.Observe(Stopwatch.GetElapsedTime(start).TotalSeconds);
                 data.StateStream = buffer;

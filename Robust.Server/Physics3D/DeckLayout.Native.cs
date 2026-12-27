@@ -20,6 +20,7 @@ public sealed partial class DeckLayout
         internal static readonly nint RankFn;
         internal static readonly nint AirFn;
         internal static readonly nint ShareFn;
+        internal static readonly nint BatchFn;
         internal static readonly nint PathFn;
         private static int _faulted;
         private static long _calls;
@@ -43,6 +44,7 @@ public sealed partial class DeckLayout
                     NativeLibrary.TryGetExport(lib, "p_rank_v1", out var rank) &&
                     NativeLibrary.TryGetExport(lib, "p_air_samples_v1", out var air) &&
                     NativeLibrary.TryGetExport(lib, "p_path_v2", out var path) &&
+                    NativeLibrary.TryGetExport(lib, "p_share_batch_v1", out var batch) &&
                     NativeLibrary.TryGetExport(lib, "p_share_v1", out var share))
                 {
                     MergeFn = merge;
@@ -51,6 +53,7 @@ public sealed partial class DeckLayout
                     AirFn = air;
                     PathFn = path;
                     ShareFn = share;
+                    BatchFn = batch;
                     return;
                 }
                 NativeLibrary.Free(lib);

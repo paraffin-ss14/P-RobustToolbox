@@ -128,6 +128,12 @@ internal sealed partial class PvsSystem
         }
         else
         {
+            if (stateStream != null)
+            {
+                var encoded = batch.Encode(stateStream, ctx, MsgState.CompressionThreshold);
+                System.Threading.Interlocked.Add(ref ObserverBytes, encoded.EncodedSize);
+                System.Threading.Interlocked.Increment(ref ObserverStates);
+            }
             // Always "ack" dummy sessions.
             data.RequestedFull = false;
             lock (PendingAcks)

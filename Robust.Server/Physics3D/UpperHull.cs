@@ -26,7 +26,7 @@ public sealed class UpperHull
     }
 
     public readonly record struct Pose(Vector2 Origin, float Yaw, Vector2 Velocity, float Angular, Vector2 Center);
-    public readonly record struct Hit(Vector2 Normal, Vector2 Point, float Time, float Depth);
+    public readonly record struct Hit(Vector2 Normal, Vector2 Point, float Time, float Depth, int Level);
     private readonly record struct Axes(Vector2 X, Vector2 Y)
     {
         public static Axes From(float yaw)
@@ -129,7 +129,8 @@ public sealed class UpperHull
                 var point = distance * normal + along * tangent;
                 if (Vector2.Dot(VelocityAt(pb, point) - VelocityAt(pa, point), normal) >= -.0001f)
                     continue;
-                hit = new Hit(normal, point, time, Math.Max(0, depth));
+                var level = (int)MathF.Round((x.Center.Z - x.Size.Z * .5f + DeckLayout.Thickness) / DeckLayout.Height);
+                hit = new Hit(normal, point, time, Math.Max(0, depth), level);
                 found = true;
             }
         }

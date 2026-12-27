@@ -7,6 +7,8 @@ namespace Robust.Server;
 
 public static partial class ServerBatch
 {
+    public const int MaxGraphNodes = 4096;
+    public const int MaxGraphEdges = 65536;
     private static long _pathCalls;
     private static long _shareCalls;
     public static long PathCalls => Interlocked.Read(ref _pathCalls);
@@ -24,7 +26,7 @@ public static partial class ServerBatch
     public static unsafe int FindPath(ReadOnlySpan<Node> nodes, ReadOnlySpan<Edge> edges, int start, int end,
         Span<int> route, float x = 0, float y = 0, float radius = 0)
     {
-        if (!Native || nodes.Length is 0 or > 512 || edges.Length is 0 or > 8192 ||
+        if (!Native || nodes.Length is 0 or > MaxGraphNodes || edges.Length is 0 or > MaxGraphEdges ||
             (uint)start >= nodes.Length || (uint)end >= nodes.Length || route.Length < nodes.Length ||
             MemoryMarshal.AsBytes(nodes).Overlaps(MemoryMarshal.AsBytes(route)) ||
             MemoryMarshal.AsBytes(edges).Overlaps(MemoryMarshal.AsBytes(route)))

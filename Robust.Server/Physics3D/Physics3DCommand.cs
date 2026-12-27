@@ -71,7 +71,7 @@ public sealed partial class Physics3DCommand : IConsoleCommand
                 $"active={system.ActiveCount} steps={system.Steps} lastMs={system.LastStepMilliseconds:F3} " +
                 $"rust={DeckLayout.RustSections.Active} sections={DeckLayout.RustSections.Calls} splits={DeckLayout.RustSections.PiecesCalls} " +
                 $"rankBatches={ServerBatch.Ranks} airBatches={ServerBatch.Samples} " +
-                $"gasShares={ServerBatch.ShareCalls} paths={ServerBatch.PathCalls} parallelRegions={PhysicsWorld3D.DeckTerrain.ParallelRegions}");
+                $"gasShares={ServerBatch.ShareCalls} paths={ServerBatch.PathCalls} parallelRegions={PhysicsWorld3D.DeckTerrain.ParallelRegions} gasWindows={ServerBatch.BatchCalls} reused={ServerBatch.BatchHits} gasRegions={ServerBatch.GasRegions}");
             return;
         }
         if (!system.Enabled)

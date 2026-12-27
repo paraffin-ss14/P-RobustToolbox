@@ -41,6 +41,8 @@ internal sealed partial class BaseServer
         if (!_logSlowTicks || elapsed <= (_slowTickMs > 0 ? _slowTickMs : _time.TickPeriod.TotalMilliseconds))
             return;
 
+        var trace = FormattableString.Invariant($"tick={_time.CurTick} elapsedMs={elapsed:F2} preMs={Stopwatch.GetElapsedTime(start,beforeSystems).TotalMilliseconds:F2} systemsMs={Stopwatch.GetElapsedTime(beforeSystems,afterSystems).TotalMilliseconds:F2} postMs={Stopwatch.GetElapsedTime(afterSystems,beforeState).TotalMilliseconds:F2} stateMs={Stopwatch.GetElapsedTime(beforeState,end).TotalMilliseconds:F2} bytes={bytes} gcMs={gc.TotalMilliseconds:F2} players={_playerManager.PlayerCount} entities={_entityManager.EntityCount}");
+        SlowTicks.Record(trace);
         if (_lastSlowLog != 0 && Stopwatch.GetElapsedTime(_lastSlowLog, end).TotalSeconds < 5)
         {
             _suppressedSlowTicks++;
