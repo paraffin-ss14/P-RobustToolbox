@@ -126,4 +126,5 @@ using (var world = new PhysicsWorld3D(Vector3.Zero))
     Check(world.GetMotion(Id(2)).Velocity.X>1 && world.GetMotion(Id(1)).Position.X<2.1,
         "same-height hulls collide and transfer momentum");
 }
+DeckScenarios.Run(Check);
 ServerScenarios.Run(Check);

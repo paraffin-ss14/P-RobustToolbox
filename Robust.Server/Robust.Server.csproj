@@ -36,7 +36,7 @@
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp.Scripting" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp.Workspaces" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp.Features" />
-    <PackageReference Include="YamlDotNet" />
+    <PackageReference Include="YamlDotNet" VersionOverride="18.1.2" />
 
     <!-- Needed to pin transitive dependency versions. -->
     <PackageReference Include="Newtonsoft.Json" />

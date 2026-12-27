@@ -35,13 +35,14 @@ public readonly record struct HullBox(Vector3 Center, Vector3 Size, float Mass);
 /// Coordinates are local to the hull, in metres. The top of a floor is at deck * Height.
 /// The integer lattice is sparse. Edits invalidate only the affected 16 x 16 sections.
 /// </summary>
-public sealed class DeckLayout
+public sealed partial class DeckLayout
 {
     public const float Height = 3;
     public const float Thickness = 0.15f;
     private const int Side = 16;
     private readonly SortedDictionary<(int Deck, int Y, int X), Section> _sections = new();
     public int Count { get; private set; }
+    internal long Mass { get; private set; }
 
     private sealed class Section
     {
@@ -78,6 +79,7 @@ public sealed class DeckLayout
         var delta = (cell.Tile == DeckTile.Empty ? 0 : 1) - (tile == DeckTile.Empty ? 0 : 1);
         Count += delta;
         section.Count += delta;
+        Mass += delta * 50 + ((cell.Tile == DeckTile.Wall ? 1 : 0) - (tile == DeckTile.Wall ? 1 : 0)) * 100;
         tile = cell.Tile;
         section.Dirty = true;
         if (section.Count == 0)
@@ -112,7 +114,7 @@ public sealed class DeckLayout
     /// A floor joins its four horizontal neighbours. A wall also reaches the underside
     /// of the deck above. Return the largest piece first with deterministic tie breaking.
     /// </summary>
-    public List<List<DeckCell>> ConnectedPieces()
+    private List<List<DeckCell>> ManagedPieces()
     {
         var remaining = new Dictionary<(int X, int Y, int Deck), DeckTile>(Count);
         foreach (var cell in Cells())
@@ -148,7 +150,7 @@ public sealed class DeckLayout
         return result;
     }
 
-    private static void Merge(Section section, int x0, int y0, int deck)
+    private static void MergeManaged(Section section, int x0, int y0, int deck)
     {
         Span<DeckTile> pending = stackalloc DeckTile[Side * Side];
         section.Tiles.CopyTo(pending);

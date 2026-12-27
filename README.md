@@ -2,7 +2,7 @@
 
 Серверная версия [RobustToolbox 300.0.0](https://github.com/space-wizards/RobustToolbox/tree/a97a4da1e194aa801ae52b93830e48af80f16306) для Space Station 14. В ней можно собрать шаттл из нескольких палуб, выбить плитку в полу и проверить, куда упадёт груз. Все палубы движутся как один корпус в общем трёхмерном мире карты.
 
-**[Руководство по 3D-физике](docs/Physics3D.ru.md)** · [Команды сервера](Robust.Server/Physics3D/Physics3DCommand.cs) · [Настройки](Robust.Server/server_config.toml) · [Условия использования](LICENSE.md)
+**[V5 и серверный Rust](docs/Physics3D-V5.ru.md)** · **[Руководство по 3D-физике](docs/Physics3D.ru.md)** · [Команды сервера](Robust.Server/Physics3D/Physics3DCommand.cs) · [Настройки](Robust.Server/server_config.toml) · [Условия использования](LICENSE.md)
 
 ## Сборка
 

@@ -24,7 +24,7 @@ public readonly record struct Motion3D(Vector3 Position, Quaternion Orientation,
 public readonly record struct Hit3D(EntityUid Entity, Vector3 Position, Vector3 Normal, float Distance);
 
 /// <summary>One isolated solver per map. Mutations are made by the game thread between steps.</summary>
-public sealed class PhysicsWorld3D : IDisposable
+public sealed partial class PhysicsWorld3D : IDisposable
 {
     private readonly BufferPool _pool = new();
     private readonly WorldProperties _properties = new();
@@ -130,7 +130,7 @@ public sealed class PhysicsWorld3D : IDisposable
     public void Add(EntityUid uid, BodySpec3D spec, Motion3D motion, DeckLayout? hull = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_bodies.ContainsKey(uid) || !uid.IsValid())
+        if (_bodies.ContainsKey(uid) || _terrain?.Owner == uid || !uid.IsValid())
             throw new ArgumentException("Expected a unique, valid entity.", nameof(uid));
         ValidateVector(motion.Position);
         ValidateVector(motion.Velocity);
@@ -347,21 +347,23 @@ public sealed class PhysicsWorld3D : IDisposable
         ValidateVector(direction);
         if (direction.LengthSquared() < 1e-10f || !float.IsFinite(distance) || distance <= 0)
             throw new ArgumentOutOfRangeException(nameof(distance));
-        var handler = new RayHandler(_owners, ignore);
+        var handler = new RayHandler(_owners, _terrain?.Owner, ignore);
         _sim.RayCast(origin, Vector3.Normalize(direction), distance, ref handler);
         return handler.Hit;
     }
 
-    private struct RayHandler(Dictionary<BodyHandle, EntityUid> owners, EntityUid? ignore) : IRayHitHandler
+    private struct RayHandler(Dictionary<BodyHandle, EntityUid> owners, EntityUid? terrain, EntityUid? ignore) : IRayHitHandler
     {
         public Hit3D? Hit;
-        public bool AllowTest(CollidableReference c) => owners[c.BodyHandle] != ignore;
+        private EntityUid Owner(CollidableReference c) =>
+            c.Mobility == CollidableMobility.Static ? terrain!.Value : owners[c.BodyHandle];
+        public bool AllowTest(CollidableReference c) => Owner(c) != ignore;
         public bool AllowTest(CollidableReference c, int childIndex) => true;
         public void OnRayHit(in RayData ray, ref float maximumT, float t, in Vector3 normal,
             CollidableReference c, int childIndex)
         {
             maximumT = t;
-            Hit = new Hit3D(owners[c.BodyHandle], ray.Origin + t * ray.Direction, normal, t);
+            Hit = new Hit3D(Owner(c), ray.Origin + t * ray.Direction, normal, t);
         }
     }
 
@@ -371,6 +373,7 @@ public sealed class PhysicsWorld3D : IDisposable
             return;
         foreach (var uid in _bodies.Keys)
             Remove(uid);
+        _terrain?.Clear();
         _sim.Dispose();
         _pool.Clear();
         _disposed = true;

@@ -67,7 +67,8 @@ public sealed partial class Physics3DCommand : IConsoleCommand
         if (args[0] == "stats")
         {
             shell.WriteLine($"enabled={system.Enabled} maps={system.WorldCount} bodies={system.BodyCount} " +
-                $"active={system.ActiveCount} steps={system.Steps} lastMs={system.LastStepMilliseconds:F3}");
+                $"active={system.ActiveCount} steps={system.Steps} lastMs={system.LastStepMilliseconds:F3} " +
+                $"rust={DeckLayout.RustSections.Active} sections={DeckLayout.RustSections.Calls} splits={DeckLayout.RustSections.PiecesCalls}");
             return;
         }
         if (!system.Enabled)

@@ -1,0 +1,35 @@
+name: Server deck compatibility
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'Robust.Server/Physics3D/**'
+      - 'Robust.Server/Robust.Server.csproj'
+      - 'Tools/ServerPhysics3D/**'
+      - 'MSBuild/Robust.Engine.Version.props'
+      - '.github/workflows/server-decks.yml'
+  schedule:
+    - cron: '21 6 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Test native and managed deck physics and check the launcher catalogue
+        run: python Tools/ServerPhysics3D/check.py --catalog
+      - name: Review server dependency advisories
+        run: dotnet list Robust.Server/Robust.Server.csproj package --vulnerable --include-transitive
