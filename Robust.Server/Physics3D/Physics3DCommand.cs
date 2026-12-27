@@ -23,6 +23,7 @@ public sealed partial class Physics3DCommand : IConsoleCommand
         physics3d tile NET X Y DECK floor|wall|empty
         physics3d import NET GRID_NET DECK
         physics3d split NET
+        physics3d breach NET X Y LOWER_DECK UPPER_DECK RADIUS
         physics3d mount NET X Y DECK VISUAL_PROTOTYPE
         physics3d view NET DECK|reset
         physics3d impulse NET IX IY IZ [WORLD_X WORLD_Y WORLD_Z]
@@ -68,7 +69,8 @@ public sealed partial class Physics3DCommand : IConsoleCommand
         {
             shell.WriteLine($"enabled={system.Enabled} maps={system.WorldCount} bodies={system.BodyCount} " +
                 $"active={system.ActiveCount} steps={system.Steps} lastMs={system.LastStepMilliseconds:F3} " +
-                $"rust={DeckLayout.RustSections.Active} sections={DeckLayout.RustSections.Calls} splits={DeckLayout.RustSections.PiecesCalls}");
+                $"rust={DeckLayout.RustSections.Active} sections={DeckLayout.RustSections.Calls} splits={DeckLayout.RustSections.PiecesCalls} " +
+                $"rankBatches={ServerBatch.Ranks} airBatches={ServerBatch.Samples}");
             return;
         }
         if (!system.Enabled)
@@ -123,6 +125,14 @@ public sealed partial class Physics3DCommand : IConsoleCommand
                         throw new ArgumentException("Expected an existing grid.");
                     system.EditHull(Find(1), system.CaptureDeck(Find(2), Number(3)));
                     break;
+                case "breach" when args.Length == 7:
+                {
+                    var broken = system.Breach(Find(1), Number(2), Number(3), Number(4), Number(5), Number(6));
+                    foreach (var fragment in broken)
+                        Created(fragment);
+                    shell.WriteLine($"Breach complete. Fragments={broken.Count}.");
+                    break;
+                }
                 case "split" when args.Length == 2:
                     var fragments = system.SplitHull(Find(1));
                     foreach (var fragment in fragments)

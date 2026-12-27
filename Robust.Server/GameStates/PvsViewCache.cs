@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using Robust.Shared.GameObjects;
 using Robust.Shared.Map;
 using Robust.Shared.Maths;
@@ -75,10 +76,20 @@ internal sealed class PvsViewCache
     private readonly List<(PvsChunk Chunk, MapCoordinates Position, Matrix3x2 Inverse)> _inputs = new();
     private readonly List<(PvsChunk Chunk, float Distance)> _sorted = new();
 
+    // Moving eyes can keep the same chunk set for many ticks. Geometry is reused
+    // only when all entries still share one transform and map.
+    private ServerBatch.Point[] _points = [];
+    private bool _homogeneous;
+
     public bool TryRestore(PvsSession session, long revision)
     {
-        if (revision != _revision || _inputs.Count != session.ChunkSet.Count ||
-            !_eye.Equals(session.Viewers[0]))
+        if (revision != _revision || _inputs.Count != session.ChunkSet.Count)
+            return false;
+
+        var eye = session.Viewers[0];
+        var moved = !_eye.Equals(eye);
+        if (moved && (!_homogeneous || _inputs.Count == 0 || eye.Position.MapId != _inputs[0].Position.MapId ||
+            !float.IsFinite(eye.Scale) || eye.Scale <= 0))
             return false;
 
         var index = 0;
@@ -90,6 +101,23 @@ internal sealed class PvsViewCache
                 return false;
         }
 
+        if (moved)
+        {
+            var pos = eye.Position.Position;
+            var local = Vector2.Transform(pos, _inputs[0].Inverse);
+            var count = _inputs.Count;
+            Span<ServerBatch.Distance> ranks = stackalloc ServerBatch.Distance[count];
+            ServerBatch.Rank(_points.AsSpan(0, count), new(pos, local), eye.Scale, ranks);
+            var d = session.ChunkDistanceSq;
+            CollectionsMarshal.SetCount(d, count);
+            for (var i = 0; i < count; i++)
+            {
+                d[i] = ranks[i].Squared;
+                _sorted[i] = (_inputs[i].Chunk, ranks[i].Chebyshev);
+            }
+            CollectionsMarshal.AsSpan(d).Sort(CollectionsMarshal.AsSpan(_sorted));
+            _eye = eye;
+        }
         session.Chunks.AddRange(_sorted);
         return true;
     }
@@ -99,8 +127,22 @@ internal sealed class PvsViewCache
         _inputs.Clear();
         _sorted.Clear();
         _eye = session.Viewers[0];
+        _homogeneous = session.ChunkSet.Count is >= 16 and <= 256;
         foreach (var chunk in session.ChunkSet)
+        {
+            if (_inputs.Count != 0 && (_inputs[0].Inverse != chunk.InvWorldMatrix ||
+                _inputs[0].Position.MapId != chunk.Position.MapId))
+                _homogeneous = false;
             _inputs.Add((chunk, chunk.Position, chunk.InvWorldMatrix));
+        }
+
+        if (_homogeneous)
+        {
+            if (_points.Length < _inputs.Count)
+                _points = new ServerBatch.Point[_inputs.Count];
+            for (var i = 0; i < _inputs.Count; i++)
+                _points[i] = new(_inputs[i].Position.Position, _inputs[i].Chunk.Centre);
+        }
         _sorted.AddRange(session.Chunks);
         _revision = revision;
     }

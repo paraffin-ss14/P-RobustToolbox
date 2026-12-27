@@ -1,5 +1,6 @@
 //! Server-only greedy rectangle cover. The caller retains all memory.
 //! Order is row-major, maximum width first, then maximum height.
+mod batch;
 mod connect;
 const SIDE: usize = 16;
 const N: usize = SIDE * SIDE;

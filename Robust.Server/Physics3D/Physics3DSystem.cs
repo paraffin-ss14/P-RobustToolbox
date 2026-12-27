@@ -437,7 +437,30 @@ public sealed partial class Physics3DSystem : EntitySystem
         return fragments;
     }
 
+    /// <summary>Remove disconnected cells in one construction transaction and split at most once.</summary>
+    public IReadOnlyList<EntityUid> Breach(EntityUid uid, int x, int y, int bottom, int top, int radius)
+    {
+        if (radius is < 0 or > 256 || bottom < -4096 || top > 4096 || top < bottom ||
+            x is < -100000 or > 100000 || y is < -100000 or > 100000)
+            throw new ArgumentOutOfRangeException(nameof(radius));
+        var layout = Comp<Physics3DComponent>(uid).Layout ?? throw new InvalidOperationException("Expected a hull.");
+        var edits = new List<DeckCell>();
+        foreach (var cell in layout.Cells())
+        {
+            if (cell.Deck < bottom || cell.Deck > top)
+                continue;
+            var dx = (long)cell.X - x;
+            var dy = (long)cell.Y - y;
+            if (dx * dx + dy * dy <= radius * radius)
+                edits.Add(new DeckCell(cell.X, cell.Y, cell.Deck, DeckTile.Empty));
+        }
+        return ApplyEdits(uid, edits, true);
+    }
+
     public void EditHull(EntityUid uid, IReadOnlyList<DeckCell> edits)
+        => ApplyEdits(uid, edits, false);
+
+    private IReadOnlyList<EntityUid> ApplyEdits(EntityUid uid, IReadOnlyList<DeckCell> edits, bool split)
     {
         var world = RequireWorld(uid);
         var body = Comp<Physics3DComponent>(uid);
@@ -449,11 +472,18 @@ public sealed partial class Physics3DSystem : EntitySystem
             foreach (var cell in edits)
                 changed |= body.Layout.Set(cell);
             if (!changed)
-                return;
+                return Array.Empty<EntityUid>();
             if (body.Layout.Count == 0)
                 throw new InvalidOperationException("Delete the hull entity to remove its last tile.");
+            if (split)
+            {
+                var fragments = SplitHull(uid);
+                if (fragments.Count != 0)
+                    return fragments;
+            }
             world.RebuildHull(uid, body.Layout);
             body.Cells = body.Layout.Cells().ToList();
+            return Array.Empty<EntityUid>();
         }
         catch
         {

@@ -37,7 +37,7 @@ public sealed partial class PhysicsWorld3D : IDisposable
     private bool _disposed;
 
     private readonly record struct Entry(BodyHandle Handle, TypedIndex Shape, Vector3 Center,
-        float Mass, BodySpec3D Spec, int BoxCount);
+        float Mass, BodySpec3D Spec, int BoxCount, int Refits);
 
     public int Count => _bodies.Count;
     public int ActiveCount => _sim.Bodies.ActiveSet.Count;
@@ -140,6 +140,7 @@ public sealed partial class PhysicsWorld3D : IDisposable
             spec.Rotation > Rotation3D.Locked || !float.IsFinite(spec.Mass) || spec.Mass <= 0)
             throw new ArgumentOutOfRangeException(nameof(spec));
         var orientation = Quaternion.Normalize(motion.Orientation);
+        var previousRefits = HullRefits;
         var shape = MakeShape(spec, hull, out var inertia, out var center, out var count);
         var mass = 1 / inertia.InverseMass;
         var angular = motion.AngularVelocity;
@@ -167,7 +168,7 @@ public sealed partial class PhysicsWorld3D : IDisposable
         if (handle.Value >= _properties.GravityScale.Length)
             Array.Resize(ref _properties.GravityScale, (handle.Value + 1) * 2);
         _properties.GravityScale[handle.Value] = spec.GravityScale;
-        _bodies.Add(uid, new Entry(handle, shape, center, mass, spec, count));
+        _bodies.Add(uid, new Entry(handle, shape, center, mass, spec, count, previousRefits == HullRefits ? 0 : _recycledAge));
         _owners.Add(handle, uid);
     }
 
@@ -218,13 +219,61 @@ public sealed partial class PhysicsWorld3D : IDisposable
             builder.BuildDynamicCompound(out var children, out inertia, out center);
             count = children.Length;
             return count > 16
-                ? _sim.Shapes.Add(new BigCompound(children, _sim.Shapes, _pool))
+                ? BuildLargeHull(children)
                 : _sim.Shapes.Add(new Compound(children));
         }
         finally
         {
             builder.Dispose();
         }
+    }
+
+    // A rebuild can reuse the previous spatial hierarchy. The old body is removed
+    // before editing the tree, so no collision pair can retain a stale child index.
+    private Tree? _recycledTree;
+    private int _recycledAge;
+    public long HullRefits { get; private set; }
+
+    private TypedIndex BuildLargeHull(Buffer<CompoundChild> children)
+    {
+        if (_recycledTree is not { } tree ||
+            Math.Abs(children.Length - tree.LeafCount) > tree.LeafCount / 8)
+            return _sim.Shapes.Add(new BigCompound(children, _sim.Shapes, _pool));
+
+        // The centre of mass may shift even when just one tile changes.
+        // Refresh every leaf, retaining the hierarchy instead of sorting it again.
+        _recycledTree = null;
+        while (tree.LeafCount > children.Length)
+            tree.RemoveAt(tree.LeafCount - 1);
+        for (var i = 0; i < children.Length; i++)
+        {
+            ref var child = ref children[i];
+            ref var box = ref _sim.Shapes.GetShape<Box>(child.ShapeIndex.Index);
+            var extent = new Vector3(box.HalfWidth, box.HalfHeight, box.HalfLength);
+            var position = child.LocalPose.Position;
+            if (i < tree.LeafCount)
+                tree.UpdateBounds(i, position - extent, position + extent);
+            else
+            {
+                var bounds = new BepuUtilities.BoundingBox(position - extent, position + extent);
+                tree.Add(ref bounds, _pool);
+            }
+        }
+        tree.Refit();
+        HullRefits++;
+        return _sim.Shapes.Add(new BigCompound { Children = children, Tree = tree });
+    }
+
+    private void RecycleHull(Entry entry)
+    {
+        var old = _sim.Shapes.GetShape<BigCompound>(entry.Shape.Index);
+        _sim.Shapes.Remove(entry.Shape);
+        // Hull children are unique boxes allocated by CompoundBuilder.
+        for (var i = 0; i < old.Children.Length; i++)
+            _sim.Shapes.Remove(old.Children[i].ShapeIndex);
+        _pool.Return(ref old.Children);
+        _recycledTree = old.Tree;
+        _recycledAge = entry.Refits + 1;
     }
 
     public void RebuildHull(EntityUid uid, DeckLayout layout)
@@ -235,8 +284,20 @@ public sealed partial class PhysicsWorld3D : IDisposable
         if (IsDocked(entry.Handle))
             throw new InvalidOperationException("Undock before changing hull geometry.");
         var motion = GetMotion(uid);
-        Remove(uid);
-        Add(uid, entry.Spec, motion, layout);
+        // Periodic full builds bound tree degradation after repeated cuts.
+        RemoveCore(uid, entry.BoxCount >= 128 && entry.Refits < 15);
+        try
+        {
+            Add(uid, entry.Spec, motion, layout);
+        }
+        finally
+        {
+            if (_recycledTree is { } unused)
+            {
+                unused.Dispose(_pool);
+                _recycledTree = null;
+            }
+        }
         WakeNeighbours(_sim.Bodies[_bodies[uid].Handle].BoundingBox);
     }
 
@@ -319,7 +380,9 @@ public sealed partial class PhysicsWorld3D : IDisposable
         return true;
     }
 
-    public bool Remove(EntityUid uid)
+    public bool Remove(EntityUid uid) => RemoveCore(uid, false);
+
+    private bool RemoveCore(EntityUid uid, bool recycle)
     {
         if (!_bodies.TryGetValue(uid, out var entry))
             return false;
@@ -336,7 +399,10 @@ public sealed partial class PhysicsWorld3D : IDisposable
         }
         _owners.Remove(entry.Handle);
         _sim.Bodies.Remove(entry.Handle);
-        _sim.Shapes.RecursivelyRemoveAndDispose(entry.Shape, _pool);
+        if (recycle)
+            RecycleHull(entry);
+        else
+            _sim.Shapes.RecursivelyRemoveAndDispose(entry.Shape, _pool);
         return true;
     }
 

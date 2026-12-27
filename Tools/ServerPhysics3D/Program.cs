@@ -127,4 +127,5 @@ using (var world = new PhysicsWorld3D(Vector3.Zero))
         "same-height hulls collide and transfer momentum");
 }
 DeckScenarios.Run(Check);
+ServerBatchScenarios.Run(Check);
 ServerScenarios.Run(Check);

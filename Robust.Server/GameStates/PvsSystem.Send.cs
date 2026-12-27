@@ -23,6 +23,7 @@ internal sealed partial class PvsSystem
             return;
 
         _sendTick = _gameTiming.CurTick;
+        _sendJob.Width = _sessions.Length >= Math.Max(32, _parallelMgr.ParallelProcessCount * 8) ? 4 : 1;
 
         if (_async)
         {
@@ -34,7 +35,34 @@ internal sealed partial class PvsSystem
         _parallelManager.ProcessNow(_sendJob, _sendJob.Count);
     }
 
-    private void SendSessionState(PvsSession data, ZStdCompressionContext ctx, GameTick sendTick)
+    // Each job owns exactly one payload. Serialized buffers stay immutable until
+    // all jobs finish. Never share on the basis of visibility, length or a hash.
+    private struct SendBatch : IDisposable
+    {
+        private System.IO.MemoryStream? _input;
+        private ZStdPayload _payload;
+
+        public ZStdPayload Encode(System.IO.MemoryStream input, ZStdCompressionContext ctx, int threshold)
+        {
+            if (_input != null && _payload.IsCompressed && input.Length > threshold &&
+                input.Length == _input.Length && input.AsSpan().SequenceEqual(_input.AsSpan()))
+                return _payload;
+
+            Dispose();
+            _payload = ZStdPayload.Create(input, ctx, threshold);
+            _input = input;
+            return _payload;
+        }
+
+        public void Dispose()
+        {
+            _payload.Dispose();
+            _payload = default;
+            _input = null;
+        }
+    }
+
+    private void SendSessionState(PvsSession data, ZStdCompressionContext ctx, GameTick sendTick, ref SendBatch batch)
     {
         var stateStream = data.StateStream;
         data.StateStream = null;
@@ -49,7 +77,7 @@ internal sealed partial class PvsSystem
             var start = _extendedMetrics ? Stopwatch.GetTimestamp() : 0;
             var sample = _adaptiveCompression && stateStream.Length is > MsgState.CompressionThreshold and <= 768;
             var skip = sample && data.SmallPacketCooldown > 0;
-            using var payload = ZStdPayload.Create(stateStream, ctx, skip ? 768 : MsgState.CompressionThreshold);
+            var payload = batch.Encode(stateStream, ctx, skip ? 768 : MsgState.CompressionThreshold);
             if (start != 0)
                 CompressTime.Observe(Stopwatch.GetElapsedTime(start).TotalSeconds);
 
@@ -114,28 +142,38 @@ internal sealed partial class PvsSystem
     {
         public int BatchSize => 1;
         private PvsSystem _pvs = _pvs;
-        public int Count => _pvs._sessions.Length;
+        public int Width = 1;
+        public int Count => (_pvs._sessions.Length + Width - 1) / Width;
 
         public void Execute(int index)
         {
-            var data = _pvs._sessions[index];
+            var end = Math.Min((index + 1) * Width, _pvs._sessions.Length);
+            var batch = new SendBatch();
             // A runtime compression-level change can replace the pool while we're sending.
             var pool = _pvs._threadResourcesPool;
             var resource = pool.Get();
 
             try
             {
-                _pvs.SendSessionState(data, resource.CompressionContext, _pvs._sendTick);
-            }
-            catch (Exception e)
-            {
-                _pvs.Log.Log(LogLevel.Error, e, $"Caught exception while sending mail for {data.Session}.");
+                for (var i = index * Width; i < end; i++)
+                {
+                    var data = _pvs._sessions[i];
+                    try
+                    {
+                        _pvs.SendSessionState(data, resource.CompressionContext, _pvs._sendTick, ref batch);
+                    }
+                    catch (Exception e)
+                    {
+                        _pvs.Log.Log(LogLevel.Error, e, $"Caught exception sending state to {data.Session}.");
 #if !EXCEPTION_TOLERANCE
-                throw;
+                        throw;
 #endif
+                    }
+                }
             }
             finally
             {
+                batch.Dispose();
                 pool.Return(resource);
             }
         }
