@@ -99,6 +99,14 @@ public sealed partial class DeckLayout
         }
     }
 
+    // Each region owns its sections. This stage never touches BEPU or the ECS.
+    internal void PrepareBoxes()
+    {
+        foreach (var ((deck, y, x), section) in _sections)
+            if (section.Dirty)
+                Merge(section, x * Side, y * Side, deck);
+    }
+
     public IEnumerable<HullBox> GetBoxes()
     {
         foreach (var ((deck, y, x), section) in _sections)

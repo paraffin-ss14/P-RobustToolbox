@@ -5,8 +5,53 @@ using Robust.Shared.GameObjects;
 
 static class ServerBatchScenarios
 {
+    private static void Simulation(Action<bool, string> check)
+    {
+        if (ServerBatch.Native)
+        {
+            Span<int> route = stackalloc int[3];
+            var count = ServerBatch.FindPath([new(0,0,2),new(1,0,3),new(2,0,3)],
+                [new(2,11),new(1,1),new(2,1)],0,2,route);
+            check(count == 3 && route.SequenceEqual([0,1,2]), "native A* takes lower-cost route");
+        }
+        var a = new float[] { 12, 0, .000001f };
+        var b = new float[] { 0, 8, 0 };
+        var flux = ServerBatch.ShareGas(a,b,[2,4,1],4,.0001f,false,false,true);
+        check(flux == new ServerBatch.Flux(1,5,6,8) && a[0]==9 && b[1]==6, "LINDA heat and species flux");
+
+        using var first = new PhysicsWorld3D(Vector3.Zero);
+        using var second = new PhysicsWorld3D(Vector3.Zero);
+        var terrain = first.CreateDeckTerrain(new EntityUid(72));
+        var target = second.CreateDeckTerrain(new EntityUid(73));
+        var lhs = new UpperHull();
+        var rhs = new UpperHull();
+        terrain.Set(new DeckCell(0,0,1,DeckTile.Wall));
+        target.Set(new DeckCell(0,0,2));
+        terrain.Flush();
+        target.Flush();
+        lhs.Rebuild(terrain);
+        rhs.Rebuild(target);
+        var p1 = new UpperHull.Pose(Vector2.Zero,0,new(12,0),0,Vector2.Zero);
+        var p2 = new UpperHull.Pose(new(2,0),0,Vector2.Zero,0,new(2,0));
+        check(!UpperHull.Contact(lhs,p1,rhs,p2,.25f,out _),"neighbouring heights clear each other");
+        target.Set(new DeckCell(0,0,1));
+        target.Flush();
+        rhs.Rebuild(target);
+        check(UpperHull.Contact(lhs,p1,rhs,p2,.25f,out var hit) && hit.Normal == Vector2.UnitX &&
+            MathF.Abs(hit.Time - 1f/12) < .00001f, "swept deck contact at expected time");
+        check(!UpperHull.Contact(lhs,p1 with { Velocity = -p1.Velocity },rhs,p2,.25f,out _),
+            "receding decks receive no second impulse");
+        check(UpperHull.Contact(lhs,p1,rhs,p2 with { Yaw = .25f },.25f,out _), "rotated upper deck contact");
+        for (var y = 0; y < 64; y++)
+        for (var x = -64; x < 64; x++)
+            terrain.Set(new DeckCell(x,y,3));
+        check(terrain.Flush() == 8 && terrain.Count == 8193 && terrain.Mass == 409750,
+            "eight independent regions merge before deterministic BEPU commit");
+    }
+
     internal static void Run(Action<bool,string> check)
     {
+        Simulation(check);
         var random = new Random(2761);
         var points = new ServerBatch.Point[256];
         var ranks = new ServerBatch.Distance[256];

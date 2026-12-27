@@ -7,7 +7,7 @@ using Robust.Server.Physics3D;
 namespace Robust.Server;
 
 /// <summary>Server-only snapshot math. ECS reads, writes and ordering stay in the caller.</summary>
-public static class ServerBatch
+public static partial class ServerBatch
 {
     [StructLayout(LayoutKind.Sequential)]
     internal readonly record struct Point(Vector2 World, Vector2 Local);

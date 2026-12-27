@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Threading;
+using System.Threading.Tasks;
 using BepuPhysics;
 using BepuPhysics.Collidables;
 using Robust.Shared.GameObjects;
@@ -49,6 +51,21 @@ public sealed partial class PhysicsWorld3D
         public long Mass { get; private set; }
         public int RegionCount => _regions.Count;
         public int ShapeCount { get; private set; }
+        private static long _parallelRegions;
+        public static long ParallelRegions => Interlocked.Read(ref _parallelRegions);
+        private static readonly ParallelOptions Options = new()
+        {
+            MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount / 2, 1, 8)
+        };
+
+        // Read after Flush. The caller owns the list and may retain it until the next edit.
+        public void CopyUpperBoxes(List<HullBox> target)
+        {
+            target.Clear();
+            foreach (var (key, region) in _regions)
+                if (key.Deck > 0)
+                    target.AddRange(region.Layout.GetBoxes());
+        }
 
         public bool Set(DeckCell cell)
         {
@@ -74,6 +91,25 @@ public sealed partial class PhysicsWorld3D
         {
             ObjectDisposedException.ThrowIf(_world._disposed, this);
             var changed = _dirty.Count;
+            if (changed >= 8 && Options.MaxDegreeOfParallelism > 1)
+            {
+                var work = new Region[changed];
+                var index = 0;
+                var cells = 0;
+                foreach (var key in _dirty)
+                {
+                    var r = _regions[key];
+                    work[index++] = r;
+                    cells += r.Layout.Count;
+                }
+                if (cells >= 1024)
+                {
+                    Parallel.For(0, work.Length, Options, i => work[i].Layout.PrepareBoxes());
+                    Interlocked.Add(ref _parallelRegions, changed);
+                }
+            }
+
+            // Commit in sorted order. Shapes, handles, and wake-ups stay on the owner thread.
             foreach (var key in _dirty)
             {
                 var region = _regions[key];
