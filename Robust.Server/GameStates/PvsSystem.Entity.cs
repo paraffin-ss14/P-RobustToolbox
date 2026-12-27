@@ -29,29 +29,74 @@ internal sealed partial class PvsSystem
     private void OnEntityTerminating(ref EntityTerminatingEvent ev)
     {
         var meta = ev.Entity.Comp;
+        if (_slices.Count != 0)
+            _slices.Remove(ev.Entity.Owner);
 
-        _deletedEntities.Add(meta.NetEntity);
-        _deletedTick.Add(_gameTiming.CurTick);
+        _deletions.Enqueue((_gameTiming.CurTick, meta.NetEntity));
         AddSessionDeletion(meta);
         RemoveEntityFromChunk(ev.Entity.Owner, meta);
+    }
+
+    // Keep a bounded, ordered batch. Indices remain assigned until long after
+    // this tick. Flush before changing the session set or clearing visibility.
+    private const int DeletionBatchSize = 512;
+    private (GameTick Tick, NetEntity Entity, PvsIndex Index)[]? _deletionBatch;
+    private int _deletionCount;
+    private bool _batchDeletions;
+
+    private void FlushSessionDeletions()
+    {
+        if (_deletionCount == 0)
+            return;
+
+        var records = _deletionBatch.AsSpan(0, _deletionCount);
+        foreach (var session in _sessions)
+        {
+            var data = session.DataMemory.GetSpan();
+            if (data.IsEmpty)
+                continue;
+
+            var all = session.SentUnculled;
+            var history = session.DeletionHistory;
+            foreach (var (tick, entity, index) in records)
+            {
+                if (all || (index != PvsIndex.Invalid && data[index.Index].LastSeen != GameTick.Zero))
+                    history.Enqueue((tick, entity));
+            }
+        }
+
+        _deletionCount = 0;
     }
 
     private void AddSessionDeletion(MetaDataComponent meta)
     {
         // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
-        if (_sessions == null)
+        if (_sessions == null || _sessions.Length == 0)
             return;
 
         var index = meta.PvsData;
+        if (_batchDeletions || _deletionCount != 0)
+        {
+            _deletionBatch ??= new (GameTick, NetEntity, PvsIndex)[DeletionBatchSize];
+            _deletionBatch[_deletionCount++] = (_gameTiming.CurTick, meta.NetEntity, index);
+            if (_deletionCount == DeletionBatchSize)
+                FlushSessionDeletions();
+            return;
+        }
+
         foreach (var session in _sessions)
         {
+            // ProcessDisconnections can release a session between the last
+            // snapshot and a map unload, before CacheSessionData replaces it.
+            if (session.DataMemory.CurrentSize == 0)
+                continue;
             if (!session.SentUnculled
                 && (index == PvsIndex.Invalid || session.DataMemory.GetRef(index.Index).LastSeen == GameTick.Zero))
             {
                 continue;
             }
 
-            session.DeletionHistory.Add((_gameTiming.CurTick, meta.NetEntity));
+            session.DeletionHistory.Enqueue((_gameTiming.CurTick, meta.NetEntity));
         }
     }
 
@@ -62,6 +107,9 @@ internal sealed partial class PvsSystem
             DebugTools.AssertNull(meta.LastPvsLocation);
             return;
         }
+
+        if (_slices.Count != 0 && xform.ParentUid != oldParent)
+            RefreshSlice(uid, InheritedSlice(xform.ParentUid));
 
         // GridUid is only set after init.
         if (!xform._gridInitialized)

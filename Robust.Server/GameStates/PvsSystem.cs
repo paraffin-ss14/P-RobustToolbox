@@ -1,14 +1,15 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using Stopwatch = System.Diagnostics.Stopwatch;
 using System.Linq;
-using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using Microsoft.Extensions.ObjectPool;
 using Prometheus;
 using Robust.Server.Configuration;
+using Robust.Server.DataMetrics;
 using Robust.Server.GameObjects;
 using Robust.Server.Player;
 using Robust.Server.Replays;
@@ -106,12 +107,7 @@ internal sealed partial class PvsSystem : EntitySystem
     /// <summary>
     /// List of recently deleted entities.
     /// </summary>
-    private readonly List<NetEntity> _deletedEntities = new();
-
-    /// <summary>
-    /// The tick at which each entity was deleted.
-    /// </summary>
-    private readonly List<GameTick> _deletedTick = new();
+    private readonly Queue<(GameTick Tick, NetEntity Entity)> _deletions = new();
 
     private readonly HashSet<EntityUid> _toDelete = new();
 
@@ -121,7 +117,10 @@ internal sealed partial class PvsSystem : EntitySystem
     /// </summary>
     private PvsSession[] _sessions = default!;
 
+    private bool _compactHistory;
+    private bool _denseChunks;
     private bool _async;
+    private volatile bool _measurePayloads;
 
     private DefaultObjectPool<PvsThreadResources> _threadResourcesPool = default!;
     private EntityEventBus.DirectedEventHandler?[]? _getStateHandlers;
@@ -133,12 +132,26 @@ internal sealed partial class PvsSystem : EntitySystem
             Buckets = Histogram.ExponentialBuckets(0.000_001, 1.5, 25)
         });
 
+    private static readonly Histogram.Child AckTime = Histogram.WithLabels("Process Acks");
+    private static readonly Histogram.Child ChunksTime = Histogram.WithLabels("Get Chunks");
+    private static readonly Histogram.Child UpdateChunksTime = Histogram.WithLabels("Update Chunks & Overrides");
+    private static readonly Histogram.Child DirtyTime = Histogram.WithLabels("Clean Dirty");
+    private static readonly Histogram.Child LeaveTime = Histogram.WithLabels("Process Leave");
+    private static readonly Histogram.Child SendTime = Histogram.WithLabels("Send States");
+    private static readonly Histogram.Child SerializeTime = Histogram.WithLabels("Serialize States");
+    private static readonly Histogram.Child CullTime = Histogram.WithLabels("Cull History");
+    private static readonly Histogram.Child WaitTime = Histogram.WithLabels("Wait Previous Jobs");
+    private static readonly Counter StateBytes = Metrics.CreateCounter(
+        "robust_server_game_state_uncompressed_bytes_total", "Serialized game state bytes before compression.");
+    private static readonly Counter PayloadBytes = Metrics.CreateCounter(
+        "robust_server_game_state_encoded_bytes_total", "Encoded game state bytes including length fields, excluding transport headers.");
+
     public override void Initialize()
     {
         base.Initialize();
 
-        if (Marshal.SizeOf<PvsMetadata>() != Marshal.SizeOf<PvsData>())
-            throw new Exception($"Pvs struct sizes must match");
+        if (Marshal.SizeOf<PvsMetadata>() != Marshal.SizeOf<PvsMetadataFreeLink>())
+            throw new InvalidOperationException("PVS metadata and free list sizes must match.");
 
         _deletionJob = new PvsDeletionsJob(this);
         _sendJob = new PvsSendJob(this);
@@ -168,6 +181,18 @@ internal sealed partial class PvsSystem : EntitySystem
         Subs.CVar(_configManager, CVars.NetForceAckThreshold, OnForceAckChanged, true);
         Subs.CVar(_configManager, CVars.NetPvsUnackedEnterBudget, v => _unackedEnterBudget = v, true);
         Subs.CVar(_configManager, CVars.NetPvsAsync, OnAsyncChanged, true);
+        Subs.CVar(_configManager, CVars.MetricsEnabled, enabled => _measurePayloads = enabled, true);
+        Subs.CVar(_configManager, ServerPerformanceCVars.TransformCache, v => _transformCacheEnabled = v, true);
+        Subs.CVar(_configManager, ServerPerformanceCVars.CompactHistory, v => _compactHistory = v, true);
+        Subs.CVar(_configManager, ServerPerformanceCVars.DenseChunks, v => _denseChunks = v, true);
+        Subs.CVar(_configManager, ServerPerformanceCVars.BatchDeletions, v => _batchDeletions = v, true);
+        Subs.CVar(_configManager, ServerPerformanceCVars.ViewCache, v => _viewCacheEnabled = v, true);
+        Subs.CVar(_configManager, ServerPerformanceCVars.ScheduleHeavyFirst, v => _heavyFirst = v, true);
+        Subs.CVar(_configManager, ServerPerformanceCVars.ParallelThreshold, v => _parallelThreshold = Math.Max(2, v), true);
+        Subs.CVar(_configManager, ServerPerformanceCVars.AdaptiveCompression, v => _adaptiveCompression = v, true);
+        Subs.CVar(_configManager, ServerPerformanceCVars.ProfileAllocations, v => _profileComponents = v, true);
+        Subs.CVar(_configManager, ServerPerformanceCVars.ExtendedMetrics, v => _extendedMetrics = v, true);
+        Subs.CVar(_configManager, ServerPerformanceCVars.WorkerMetrics, v => _workerMetrics = v, true);
         Subs.CVar(_configManager, CVars.NetPvsCompressLevel, ResetParallelism, true);
 
         _serverGameStateManager.ClientAck += OnClientAck;
@@ -207,7 +232,7 @@ internal sealed partial class PvsSystem : EntitySystem
     /// <summary>
     /// Send this tick's game state data to players.
     /// </summary>
-    internal void SendGameStates(ICommonSession[] players)
+    internal void SendGameStates(ReadOnlySpan<ICommonSession> players)
     {
         _getStateHandlers ??= EntityManager.EventBusInternal.GetNetCompEventHandlers<ComponentGetState>();
 
@@ -291,6 +316,8 @@ internal sealed partial class PvsSystem : EntitySystem
     {
         WaitSendTask();
         WaitLeaveTask();
+        WaitDeletionTask();
+        FlushSessionDeletions();
         session.LastReceivedAck = _gameTiming.CurTick;
         session.RequestedFull = true;
         ClearSendHistory(session);
@@ -329,7 +356,7 @@ internal sealed partial class PvsSystem : EntitySystem
 
     private void CullDeletionHistory(GameTick oldestAck)
     {
-        using var _ = Histogram.WithLabels("Cull History").NewTimer();
+        using var _ = new ServerTimer(CullTime);
         CullDeletionHistoryUntil(oldestAck);
         _maps.CullDeletionHistory(oldestAck);
     }
@@ -341,14 +368,14 @@ internal sealed partial class PvsSystem : EntitySystem
 
         // After processing the entity's viewers, we set actual, budget limits.
         // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
-        if (session.Channel != null)
+        if (session.Channel is { } channel)
         {
-            session.Budget.NewLimit= _netConfigManager.GetClientCVar(session.Channel, CVars.NetPVSEntityBudget);
-            session.Budget.EnterLimit = _netConfigManager.GetClientCVar(session.Channel, CVars.NetPVSEntityEnterBudget);
+            (session.Budget.NewLimit, session.Budget.EnterLimit) = _netConfigManager.GetClientCVars(
+                channel, CVars.NetPVSEntityBudget, CVars.NetPVSEntityEnterBudget);
         }
         else
         {
-            session.Budget.NewLimit= CVars.NetPVSEntityBudget.DefaultValue;
+            session.Budget.NewLimit = CVars.NetPVSEntityBudget.DefaultValue;
             session.Budget.EnterLimit = CVars.NetPVSEntityEnterBudget.DefaultValue;
         }
 
@@ -368,16 +395,26 @@ internal sealed partial class PvsSystem : EntitySystem
         session.LastEnteringSent = session.RequestedFull ? 0 : session.Budget.EnteringSent;
 
         var toSend = session.ToSend!;
+        PvsHistory history;
+        if (_compactHistory && session.LastSent is { } last &&
+            last.PreviouslySent.TryExtend(toSend, out history))
+        {
+            _entDataListPool.Return(toSend);
+        }
+        else
+        {
+            history = new PvsHistory(toSend);
+        }
         session.ToSend = null;
 
         // Add the constructed list of visible entities to this client's history.
-        if (!session.PreviouslySent.Add(_gameTiming.CurTick, toSend, out var oldEntry))
+        if (!session.PreviouslySent.Add(_gameTiming.CurTick, history, out var oldEntry))
             return;
 
         var fromTick = session.FromTick;
         if (oldEntry.Value.Key <= fromTick || session.Overflow != null)
         {
-            _entDataListPool.Return(oldEntry.Value.Value);
+            oldEntry.Value.Value.Release(_entDataListPool);
             return;
         }
 
@@ -415,7 +452,7 @@ internal sealed partial class PvsSystem : EntitySystem
         }
 
         pvsSession.PreviouslySent.TryGetValue(_gameTiming.CurTick - 1, out var lastSent);
-        foreach (var intPtr in CollectionsMarshal.AsSpan(lastSent))
+        foreach (var intPtr in lastSent.Indices)
         {
             ref var data = ref pvsSession.DataMemory.GetRef(intPtr.Index);
             DebugTools.Assert(data.LastSeen != GameTick.Zero);
@@ -426,41 +463,17 @@ internal sealed partial class PvsSystem : EntitySystem
     }
 #endif
 
-    private (Vector2 worldPos, float range, EntityUid? map) CalcViewBounds(Entity<TransformComponent, EyeComponent?> eye)
-    {
-        var size = _priorityViewSize;
-        var worldPos = _transform.GetWorldPosition(eye.Comp1);
-
-        if (eye.Comp2 is not null)
-        {
-            // not using EyeComponent.Eye.Position, because it's updated only on the client's side
-            worldPos += eye.Comp2.Offset;
-            size *= eye.Comp2.PvsScale;
-        }
-
-        size = Math.Max(size, 1);
-
-        return (worldPos, size / 2f, eye.Comp1.MapUid);
-    }
-
     private void CullDeletionHistoryUntil(GameTick tick)
     {
         if (tick == GameTick.MaxValue)
         {
-            _deletedEntities.Clear();
-            _deletedTick.Clear();
+            _deletions.Clear();
             return;
         }
 
-        for (var i = _deletedEntities.Count - 1; i >= 0; i--)
-        {
-            var delTick = _deletedTick[i];
-            if (delTick > tick)
-                continue;
-
-            _deletedEntities.RemoveSwap(i);
-            _deletedTick.RemoveSwap(i);
-        }
+        // Deletions are appended on the game thread in tick order.
+        while (_deletions.TryPeek(out var entry) && entry.Tick <= tick)
+            _deletions.Dequeue();
     }
 
     private void BeforeSerializeStates()
@@ -477,22 +490,39 @@ internal sealed partial class PvsSystem : EntitySystem
             ProcessVisibleChunks();
         }
 
-        ackJob?.WaitOne();
+        if (ackJob == null)
+            return;
+        var start = _extendedMetrics ? Stopwatch.GetTimestamp() : 0;
+        ackJob.WaitOne();
+        if (start != 0)
+            AckWaitTime.Observe(Stopwatch.GetElapsedTime(start).TotalSeconds);
     }
 
     internal void ProcessDisconnections()
     {
-        WaitSendTask();
-        WaitLeaveTask();
+        if (_sendTask != null || _leaveTask != null || _deletionTask != null)
+        {
+            using var timer = new ServerTimer(WaitTime);
+            WaitSendTask();
+            WaitLeaveTask();
+            // The deletion job enumerates PlayerData and writes session memory. Finish
+            // it before removing sessions or adding new ones in CacheSessionData.
+            WaitDeletionTask();
+        }
+        FlushSessionDeletions();
+        _toAck.Clear();
 
         foreach (var session in _disconnected)
         {
+            PendingAcks.Remove(session);
+            _seenAllEnts.Remove(session);
             if (PlayerData.Remove(session, out var pvsSession))
             {
                 ClearSendHistory(pvsSession);
                 FreeSessionDataMemory(pvsSession);
             }
         }
+        _disconnected.Clear();
     }
 
     private WaitHandle? _sendTask;
@@ -515,7 +545,7 @@ internal sealed partial class PvsSystem : EntitySystem
         _deletionTask = null;
     }
 
-    internal void CacheSessionData(ICommonSession[] players)
+    internal void CacheSessionData(ReadOnlySpan<ICommonSession> players)
     {
         Array.Resize(ref _sessions, players.Length);
         for (var i = 0; i < players.Length; i++)

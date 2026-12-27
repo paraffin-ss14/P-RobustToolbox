@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using Robust.Shared.Collections;
 using Robust.Shared.GameObjects;
 using Robust.Shared.GameStates;
+using Robust.Shared.Map;
 using Robust.Shared.Network;
 using Robust.Shared.Network.Messages;
 using Robust.Shared.Player;
@@ -33,29 +34,34 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
     /// <summary>
     /// All entities that this session saw during the last <see cref="PvsSystem.SentHistorySize"/> ticks.
     /// </summary>
-    public OverflowDictionary<GameTick, List<PvsIndex>> PreviouslySent = new(sentHistorySize);
+    public OverflowDictionary<GameTick, PvsHistory> PreviouslySent = new(sentHistorySize);
 
     /// <summary>
     /// <see cref="PreviouslySent"/> overflow in case a player's last ack is more than
     /// <see cref="PvsSystem.SentHistorySize"/> ticks behind the current tick.
     /// </summary>
-    public (GameTick Tick, List<PvsIndex> SentEnts)? Overflow;
+    public (GameTick Tick, PvsHistory SentEnts)? Overflow;
 
     /// <summary>
     /// The client's current visibility mask.
     /// </summary>
     public int VisMask;
+    public int ViewSlice = 1;
+    public HashSet<int>? ExtraSlices;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool SeesSlice(int slice) => slice == 0 || slice == ViewSlice || ExtraSlices?.Contains(slice) == true;
 
     /// <summary>
     /// The list that is currently being prepared for sending.
     /// </summary>
-    public List<PvsIndex>? ToSend;
+    public PvsHistoryBuffer? ToSend;
 
     /// <summary>
     /// The <see cref="ToSend"/> list from the previous tick. Also caches the current tick that the PVS leave message
     /// should belong to, in case the processing is ever run asynchronously with normal system/game ticking.
     /// </summary>
-    public (GameTick ToTick, List<PvsIndex> PreviouslySent)? LastSent;
+    public (GameTick ToTick, PvsHistory PreviouslySent)? LastSent;
 
     /// <summary>
     /// Visible chunks, sorted by proximity to the client's viewers.
@@ -75,8 +81,8 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
     /// <summary>
     /// The client's current eyes/viewers.
     /// </summary>
-    public Entity<TransformComponent, EyeComponent?>[] Viewers
-        = Array.Empty<Entity<TransformComponent, EyeComponent?>>();
+    public readonly List<(EntityUid Uid, MapCoordinates Position, float Scale)> Viewers = new(1);
+    public PvsViewCache? ViewCache;
 
     /// <summary>
     /// If true, the client has explicitly requested a full state. Unlike the first state, we will send them all data,
@@ -93,6 +99,9 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
     /// List of entity states to send to the client.
     /// </summary>
     public readonly List<EntityState> States = new();
+
+    // Unculled updates and replays send chunk entities after their roots.
+    public List<EntityState>? ChunkStates;
 
     /// <summary>
     /// Information about the current number of entities that are being sent to the player this tick. Used to enforce
@@ -114,6 +123,10 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
     /// Start tick for the time window of data that has to be sent to this player.
     /// </summary>
     public GameTick FromTick;
+
+    // Updated once per session by its serialization / send job respectively.
+    public long SerializationCost;
+    public int SmallPacketCooldown;
 
     // TODO PVS support this properly. I.e., add a command, and remove from _seenAllEnts
     public bool DisableCulling;
@@ -139,7 +152,7 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
     /// Deleted entities that this session was sent, with the tick they were deleted on. Entries are removed once the
     /// session acks a later tick.
     /// </summary>
-    public readonly List<(GameTick Tick, NetEntity Entity)> DeletionHistory = new();
+    public readonly Queue<(GameTick Tick, NetEntity Entity)> DeletionHistory = new();
 
     /// <summary>
     /// Whether this session was sent states with culling disabled since its PVS data was last cleared.
@@ -201,9 +214,10 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
 /// Class for storing session-specific information about when an entity was last sent to a player.
 /// </summary>
 /// <remarks>
-/// Size is padded to 16 bytes so
+/// Indexed independently of the metadata free list. Keep the three ticks
+/// tightly packed, as every session has a slot for every allocated index.
 /// </remarks>
-[StructLayout(LayoutKind.Sequential, Size = 16)]
+[StructLayout(LayoutKind.Sequential)]
 internal struct PvsData
 {
     /// <summary>
@@ -225,7 +239,7 @@ internal struct PvsData
 }
 
 /// <summary>
-/// Specialized struct with the same size as <see cref="PvsData"/> that is used to store metadata in the pinned PVsData array
+/// Metadata and the free list share storage. Their element sizes must match.
 /// </summary>
 [StructLayout(LayoutKind.Sequential, Size = 16)]
 internal struct PvsMetadata
@@ -247,28 +261,21 @@ internal struct PvsMetadata
     /// </summary>
     public bool IsChunkEntity
     {
-        get => (_flags & 0x80) != 0;
+        readonly get => (_flags & 0x80) != 0;
         set => _flags = value ? (byte) (_flags | 0x80) : (byte) (_flags & ~0x80);
     }
 
     public EntityLifeStage LifeStage
     {
-        get => (EntityLifeStage) (_flags & 0x7F);
+        readonly get => (EntityLifeStage) (_flags & 0x7F);
         set => _flags = (byte) (((byte) value & 0x7F) | (_flags & 0x80));
     }
 
-#if DEBUG
-    // This struct is padded to a size of 16 so it's aligned to cache boundaries nicely.
-    // We have this extra space that isn't being used,
-    // so I'm opting to use them to make debugging the free list easier.
-    // "Marker" overlaps with the field used by the free list (which occupies the unused memory of PvsMetadata).
-    // So we set it to a bogus value and BAM! Errors are obvious!
-    private byte Pad0;
-    public uint Marker;
-#endif
+    // Zero means ordinary, unfiltered 2D content. Occupies the free-link word while assigned.
+    public int Slice;
 
     [Conditional("DEBUG")]
-    public void Validate(MetaDataComponent comp)
+    public readonly void Validate(MetaDataComponent comp)
     {
         DebugTools.AssertEqual(NetEntity, comp.NetEntity);
         DebugTools.AssertEqual(VisMask, comp.VisibilityMask);
@@ -290,8 +297,7 @@ internal struct PvsMetadataFreeLink
     public int Pad0;
     public int Pad1;
     public int Pad2;
-    // We offset the NextFree to be at the end of the struct.
-    // This is so that it overlaps with the debug Marker field of PvsMetadata instead of real data.
+    // Overlaps PvsMetadata.Slice only after the slot is released.
     public PvsIndex NextFree;
 }
 
@@ -317,6 +323,9 @@ internal struct PvsBudget
     /// Entering entities sent in the previous state. Those that are still unacknowledged get resent this tick.
     /// </summary>
     public int UnackedEnterCarried;
+
+    public readonly bool Exhausted => NewCount >= NewLimit || EnterCount >= EnterLimit ||
+        UnackedEnterCarried + EnterCount >= UnackedEnterLimit;
 
     /// <summary>
     /// Entering entities sent so far this tick, including resends.

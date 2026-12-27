@@ -20,6 +20,7 @@ internal sealed partial class PvsSystem
     private void AddAllOverrides(PvsSession session)
     {
         var fromTick = session.FromTick;
+        var toTick = _gameTiming.CurTick;
         var mask = RaiseExpandEvent(session, fromTick);
 
         foreach (ref var ent in CollectionsMarshal.AsSpan(_cachedGlobalOverride))
@@ -28,8 +29,8 @@ internal sealed partial class PvsSystem
             meta.Validate(ent.Meta);
 
             // PVS overrides still respect visibility masks
-            if ((mask & meta.VisMask) == meta.VisMask)
-                AddEntity(session, ref ent, ref meta, fromTick);
+            if ((mask & meta.VisMask) == meta.VisMask && session.SeesSlice(meta.Slice))
+                AddEntity(session, ref ent, ref meta, fromTick, toTick);
         }
 
         if (!_pvsOverride.SessionOverrides.TryGetValue(session.Session, out var sessionOverrides))
@@ -59,14 +60,15 @@ internal sealed partial class PvsSystem
         };
 
         var fromTick = session.FromTick;
+        var toTick = _gameTiming.CurTick;
         foreach (ref var ent in CollectionsMarshal.AsSpan(_cachedForceOverride))
         {
             ref var meta = ref _metadataMemory.GetRef(ent.Ptr.Index);
             meta.Validate(ent.Meta);
-            AddEntity(session, ref ent, ref meta, fromTick);
+            AddEntity(session, ref ent, ref meta, fromTick, toTick);
         }
 
-        foreach (var uid in session.Viewers)
+        foreach (var (uid, _, _) in session.Viewers)
         {
             RecursivelyAddOverride(session, uid, fromTick, addChildren: false, mask);
         }
@@ -132,7 +134,8 @@ internal sealed partial class PvsSystem
         if (!_metaQuery.TryGetComponent(uid, out var meta))
             return false;
 
-        if ((mask & meta.VisibilityMask) != meta.VisibilityMask)
+        if ((mask & meta.VisibilityMask) != meta.VisibilityMask ||
+            mask != -1 && !session.SeesSlice(_metadataMemory.GetRef(meta.PvsData.Index).Slice))
             return false;
 
         if (!AddEntity(session, (uid, meta), fromTick))
@@ -159,7 +162,8 @@ internal sealed partial class PvsSystem
 
             var metadata = _metaQuery.GetComponent(child);
 
-            if ((mask & metadata.VisibilityMask) != metadata.VisibilityMask)
+            if ((mask & metadata.VisibilityMask) != metadata.VisibilityMask ||
+                !session.SeesSlice(_metadataMemory.GetRef(metadata.PvsData.Index).Slice))
                 continue;
 
             if (!AddEntity(session, (child, metadata), fromTick))

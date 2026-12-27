@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
-using Robust.Shared.Collections;
 using Robust.Shared.GameObjects;
 using Robust.Shared.GameStates;
 using Robust.Shared.Player;
@@ -23,11 +22,14 @@ internal sealed partial class PvsSystem
     /// <returns>New entity State for the given entity.</returns>
     private EntityState GetEntityState(ICommonSession? player, EntityUid entityUid, GameTick fromTick, MetaDataComponent meta)
     {
-        var changed = GetComponentChangeList(meta.NetComponents.Count);
-
         bool sendCompList = meta.LastComponentRemoved > fromTick;
-        HashSet<ushort>? netComps = sendCompList ? GetNetComponentSet() : null;
         var stateEv = new ComponentGetState(player, fromTick);
+        if (_cacheTransforms && player != null && !sendCompList && fromTick != GameTick.Zero &&
+            GetSharedTransform(entityUid, fromTick, meta, ref stateEv) is { } shared)
+            return shared;
+
+        var changed = GetComponentChangeList(meta.NetComponents.Count);
+        HashSet<ushort>? netComps = sendCompList ? GetNetComponentSet() : null;
 
         foreach (var (netId, component) in meta.NetComponents)
         {
@@ -89,7 +91,10 @@ internal sealed partial class PvsSystem
         stateEv.State = null;
         stateEv.ExcludeReplays = false;
 
+        var allocated = _profileComponents ? GC.GetAllocatedBytesForCurrentThread() : -1;
         _getStateHandlers![netId]?.Invoke(uid, comp, ref Unsafe.As<ComponentGetState, EntityEventBus.Unit>(ref stateEv));
+        if (allocated >= 0)
+            RecordComponentBytes(comp, allocated);
 
         var state = stateEv.State;
         excludeReplays = stateEv.ExcludeReplays;
@@ -137,13 +142,10 @@ internal sealed partial class PvsSystem
         var toTick = _gameTiming.CurTick;
         var fromTick = pvsSession.FromTick;
 
-        var toSend = _uidSetPool.Get();
-        var chunkStates = new ValueList<EntityState>();
         // Null sessions are replays, which use the global deletion history.
         // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
         if (session != null)
             pvsSession.SentUnculled = true;
-        DebugTools.Assert(toSend.Count == 0);
         bool enumerateAll = false;
         DebugTools.AssertEqual(toTick, _gameTiming.CurTick);
         DebugTools.Assert(toTick > fromTick);
@@ -191,79 +193,102 @@ Metadata last modified: {md.LastModifiedTick}
 Transform last modified: {Transform(uid).LastModifiedTick}");
                 }
 
-                AddOrderedState(pvsSession, state, md, ref chunkStates);
+                AddOrderedState(pvsSession, state, md);
             }
         }
         else
         {
-            for (var i = fromTick.Value + 1; i <= toTick.Value; i++)
+            // Replays and unculled sessions often have no entity changes in
+            // the last tick. Deletions and player states are handled separately.
+            if (toTick.Value - fromTick.Value == 1 &&
+                TryGetDirtyEntities(toTick, out var added, out var dirty) && added.Count == 0 && dirty.Count == 0)
+                return;
+
+            var toSend = _uidSetPool.Get();
+            try
             {
-                if (!TryGetDirtyEntities(new GameTick(i), out var add, out var dirty))
+                GetDirtyStates(pvsSession, fromTick, toTick, toSend);
+            }
+            finally
+            {
+                _uidSetPool.Return(toSend);
+            }
+        }
+
+        if (pvsSession.ChunkStates is { Count: > 0 } chunkStates)
+        {
+            pvsSession.States.AddRange(chunkStates);
+            chunkStates.Clear();
+        }
+    }
+
+    private void GetDirtyStates(PvsSession pvsSession, GameTick fromTick, GameTick toTick, HashSet<EntityUid> toSend)
+    {
+        var session = pvsSession.Session;
+        DebugTools.Assert(toSend.Count == 0);
+        for (var i = fromTick.Value + 1; i <= toTick.Value; i++)
+        {
+            if (!TryGetDirtyEntities(new GameTick(i), out var add, out var dirty))
+            {
+                // This should be unreachable if `enumerateAll` is false.
+                throw new Exception($"Failed to get tick dirty data. tick: {i}, from: {fromTick}, to {toTick}, buffer: {DirtyBufferSize}");
+            }
+
+            foreach (var uid in add)
+            {
+                if (!toSend.Add(uid) || !_metaQuery.TryGetComponent(uid, out var md))
+                    continue;
+
+                DebugTools.Assert(md.EntityLifeStage >= EntityLifeStage.Initialized, $"Entity {ToPrettyString(uid)} has not been initialized");
+                DebugTools.Assert(md.EntityLifeStage < EntityLifeStage.Terminating, $"Entity {ToPrettyString(uid)} is/has been terminated");
+                DebugTools.Assert(md.EntityLastModifiedTick >= md.CreationTick, $"Entity {ToPrettyString(uid)} last modified tick is less than creation tick");
+                DebugTools.Assert(md.EntityLastModifiedTick > fromTick, $"Entity {ToPrettyString(uid)} last modified tick is less than from tick");
+
+                var state = GetEntityState(session, uid, fromTick, md);
+
+                if (state.Empty)
                 {
-                    // This should be unreachable if `enumerateAll` is false.
-                    throw new Exception($"Failed to get tick dirty data. tick: {i}, from: {fromTick}, to {toTick}, buffer: {DirtyBufferSize}");
-                }
-
-                foreach (var uid in add)
-                {
-                    if (!toSend.Add(uid) || !_metaQuery.TryGetComponent(uid, out var md))
-                        continue;
-
-                    DebugTools.Assert(md.EntityLifeStage >= EntityLifeStage.Initialized, $"Entity {ToPrettyString(uid)} has not been initialized");
-                    DebugTools.Assert(md.EntityLifeStage < EntityLifeStage.Terminating, $"Entity {ToPrettyString(uid)} is/has been terminated");
-                    DebugTools.Assert(md.EntityLastModifiedTick >= md.CreationTick, $"Entity {ToPrettyString(uid)} last modified tick is less than creation tick");
-                    DebugTools.Assert(md.EntityLastModifiedTick > fromTick, $"Entity {ToPrettyString(uid)} last modified tick is less than from tick");
-
-                    var state = GetEntityState(session, uid, fromTick, md);
-
-                    if (state.Empty)
-                    {
-                        Log.Error($@"{nameof(GetEntityState)} returned an empty state for a new entity.
+                    Log.Error($@"{nameof(GetEntityState)} returned an empty state for a new entity.
 Tick: {fromTick}--{toTick}
 Entity: {ToPrettyString(uid)}
 Last modified: {md.EntityLastModifiedTick}
 Metadata last modified: {md.LastModifiedTick}
 Transform last modified: {Transform(uid).LastModifiedTick}");
-                        ReturnEntityState(state);
-                        continue;
-                    }
-
-                    AddOrderedState(pvsSession, state, md, ref chunkStates);
+                    ReturnEntityState(state);
+                    continue;
                 }
 
-                foreach (var uid in dirty)
-                {
-                    DebugTools.Assert(!add.Contains(uid));
-                    if (!toSend.Add(uid) || !_metaQuery.TryGetComponent(uid, out var md))
-                        continue;
+                AddOrderedState(pvsSession, state, md);
+            }
 
-                    DebugTools.Assert(md.EntityLifeStage >= EntityLifeStage.Initialized, $"Entity {ToPrettyString(uid)} has not been initialized");
-                    DebugTools.Assert(md.EntityLifeStage < EntityLifeStage.Terminating, $"Entity {ToPrettyString(uid)} is/has been terminated");
-                    DebugTools.Assert(md.EntityLastModifiedTick >= md.CreationTick, $"Entity {ToPrettyString(uid)} last modified tick is less than creation tick");
-                    DebugTools.Assert(md.EntityLastModifiedTick > fromTick, $"Entity {ToPrettyString(uid)} last modified tick is less than from tick");
+            foreach (var uid in dirty)
+            {
+                DebugTools.Assert(!add.Contains(uid));
+                if (!toSend.Add(uid) || !_metaQuery.TryGetComponent(uid, out var md))
+                    continue;
 
-                    var state = GetEntityState(session, uid, fromTick, md);
-                    if (!state.Empty)
-                        AddOrderedState(pvsSession, state, md, ref chunkStates);
-                    else
-                        ReturnEntityState(state);
-                }
+                DebugTools.Assert(md.EntityLifeStage >= EntityLifeStage.Initialized, $"Entity {ToPrettyString(uid)} has not been initialized");
+                DebugTools.Assert(md.EntityLifeStage < EntityLifeStage.Terminating, $"Entity {ToPrettyString(uid)} is/has been terminated");
+                DebugTools.Assert(md.EntityLastModifiedTick >= md.CreationTick, $"Entity {ToPrettyString(uid)} last modified tick is less than creation tick");
+                DebugTools.Assert(md.EntityLastModifiedTick > fromTick, $"Entity {ToPrettyString(uid)} last modified tick is less than from tick");
+
+                var state = GetEntityState(session, uid, fromTick, md);
+                if (!state.Empty)
+                    AddOrderedState(pvsSession, state, md);
+                else
+                    ReturnEntityState(state);
             }
         }
-
-        pvsSession.States.AddRange(chunkStates);
-        _uidSetPool.Return(toSend);
     }
 
     private static void AddOrderedState(
         PvsSession pvsSession,
         EntityState state,
-        MetaDataComponent meta,
-        ref ValueList<EntityState> chunkStates)
+        MetaDataComponent meta)
     {
         if ((meta.Flags & MetaDataFlags.ChunkEntity) != 0)
         {
-            chunkStates.Add(state);
+            (pvsSession.ChunkStates ??= new()).Add(state);
             return;
         }
 

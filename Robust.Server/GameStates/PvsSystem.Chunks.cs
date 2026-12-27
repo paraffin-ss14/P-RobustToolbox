@@ -4,7 +4,7 @@ using System.Linq;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using Prometheus;
+using Robust.Server.DataMetrics;
 using Robust.Shared.Enums;
 using Robust.Shared.GameObjects;
 using Robust.Shared.GameStates;
@@ -22,6 +22,7 @@ internal sealed partial class PvsSystem
     public const float ChunkSize = ChunkEntitySystem.ChunkSize;
 
     private readonly Dictionary<PvsChunkLocation, PvsChunk> _chunks = new();
+    private long _chunkRevision;
     private readonly List<PvsChunk> _dirtyChunks = new(64);
     private readonly List<PvsChunk> _cleanChunks = new(64);
 
@@ -66,6 +67,18 @@ internal sealed partial class PvsSystem
     /// </summary>
     private void UpdateChunkPosition(PvsChunk chunk)
     {
+        if (_denseChunks && chunk.ViewerCount >= 4 && chunk.Contents.Count >= PvsDenseChunk.BlockSize)
+        {
+            var dense = chunk.Dense ?? new PvsDenseChunk();
+            chunk.Dense = null;
+            dense.Prepare(chunk, _metadataMemory.GetSpan());
+            chunk.Dense = dense;
+        }
+        else
+        {
+            chunk.Dense = null;
+        }
+
         if (chunk.Root.Comp == null
             || chunk.Map.Comp == null
             || chunk.Root.Comp.EntityLifeStage >= EntityLifeStage.Terminating
@@ -88,7 +101,7 @@ internal sealed partial class PvsSystem
     /// </summary>
     internal void GetVisibleChunks()
     {
-        using var _= Histogram.WithLabels("Get Chunks").NewTimer();
+        using var _ = new ServerTimer(ChunksTime);
 
         DebugTools.Assert(!_chunks.Values.Any(x=> x.UpdateQueued));
         _dirtyChunks.Clear();
@@ -97,12 +110,7 @@ internal sealed partial class PvsSystem
         {
             session.Chunks.Clear();
             session.ChunkSet.Clear();
-            GetSessionViewers(session);
-
-            foreach (var eye in session.Viewers)
-            {
-                GetVisibleChunks(eye, session.ChunkSet);
-            }
+            CollectViewers(session);
         }
         DebugTools.Assert(_dirtyChunks.ToHashSet().Count == _dirtyChunks.Count);
         DebugTools.Assert(_cleanChunks.ToHashSet().Count == _cleanChunks.Count);
@@ -111,114 +119,123 @@ internal sealed partial class PvsSystem
     /// <summary>
     /// Get the chunks visible to a single entity and add them to a player's set of visible chunks.
     /// </summary>
-    private void GetVisibleChunks(Entity<TransformComponent, EyeComponent?> eye,
-        HashSet<PvsChunk> chunks)
+    private void AddViewer(PvsSession session, EntityUid uid)
     {
-        var (viewPos, range, mapUid) = CalcViewBounds(eye);
-        if (mapUid is not {} map)
+        var transform = _xformQuery.GetComponent(uid);
+        var slice = _slices.Count == 0 ? 0 : InheritedSlice(uid);
+        if (slice == 0)
+            slice = 1;
+        if (session.Viewers.Count == 0)
+            session.ViewSlice = slice;
+        else if (slice != session.ViewSlice)
+            (session.ExtraSlices ??= new()).Add(slice);
+        var eye = _eyeQuery.CompOrNull(uid);
+        var scale = eye?.PvsScale ?? 1f;
+        var viewPos = _transform.GetWorldPosition(transform) + (eye?.Offset ?? Vector2.Zero);
+        if (eye != null)
+            session.VisMask |= eye.VisibilityMask;
+
+        // Snapshot each eye once on the game thread. The worker ranks chunks using
+        // exactly the same world position, including the offset on a moving grid.
+        session.Viewers.Add((uid, new(viewPos, transform.MapID), MathF.Max(scale, 0.1f)));
+        if (transform.MapUid is not { } map)
             return;
 
-        var mapChunkEnumerator = new ChunkIndicesEnumerator(viewPos, range, ChunkSize);
-        while (mapChunkEnumerator.MoveNext(out var chunkIndices))
-        {
-            var loc = new PvsChunkLocation(map, chunkIndices.Value);
-            if (!_chunks.TryGetValue(loc, out var chunk))
-                continue;
+        var range = Math.Max(_priorityViewSize * scale, 1f) / 2f;
+        var chunks = session.ChunkSet;
+        var cache = session.ViewCache;
+        CollectWindow(map, viewPos, range, chunks, cache?.Map);
 
-            chunks.Add(chunk);
-            if (chunk.UpdateQueued)
-                continue;
-
-            chunk.UpdateQueued = true;
-            if (chunk.Dirty)
-                _dirtyChunks.Add(chunk);
-            else
-                _cleanChunks.Add(chunk);
-        }
-
+        // Always query intersecting grids, including when a stationary viewer
+        // is approached by a moving shuttle.
         _grids.Clear();
-        var rangeVec = new Vector2(range, range);
+        var rangeVec = new Vector2(range);
         var box = new Box2(viewPos - rangeVec, viewPos + rangeVec);
         _maps.FindGridsIntersecting(map, box, ref _grids, approx: true, includeMap: false);
-
+        var gridWindow = cache != null && _grids.Count == 1
+            ? cache.Grid ??= new PvsViewCache.Window()
+            : null;
+        if (cache != null && gridWindow == null)
+            cache.Grid = null;
         foreach (var (grid, _) in _grids)
         {
             var localPos = Vector2.Transform(viewPos, _transform.GetInvWorldMatrix(grid));
-            var gridChunkEnumerator = new ChunkIndicesEnumerator(localPos, range, ChunkSize);
-            while (gridChunkEnumerator.MoveNext(out var gridChunkIndices))
-            {
-                var loc = new PvsChunkLocation(grid, gridChunkIndices.Value);
-                if (!_chunks.TryGetValue(loc, out var chunk))
-                    continue;
-
-                chunks.Add(chunk);
-                if (chunk.UpdateQueued)
-                    continue;
-
-                chunk.UpdateQueued = true;
-                if (chunk.Dirty)
-                    _dirtyChunks.Add(chunk);
-                else
-                    _cleanChunks.Add(chunk);
-            }
+            CollectWindow(grid, localPos, range, chunks, gridWindow);
         }
+    }
+
+    private void CollectWindow(EntityUid root, Vector2 position, float range, HashSet<PvsChunk> chunks,
+        PvsViewCache.Window? window)
+    {
+        if (window != null && window.Refresh(root, position, range, _chunkRevision, _chunks))
+        {
+            foreach (var chunk in window.Present)
+                QueueChunk(chunk, chunks);
+            return;
+        }
+
+        var enumerator = new ChunkIndicesEnumerator(position, range, ChunkSize);
+        while (enumerator.MoveNext(out var indices))
+        {
+            if (_chunks.TryGetValue(new PvsChunkLocation(root, indices.Value), out var chunk))
+                QueueChunk(chunk, chunks);
+        }
+    }
+
+    private void QueueChunk(PvsChunk chunk, HashSet<PvsChunk> chunks)
+    {
+        if (!chunks.Add(chunk))
+            return;
+        if (chunk.UpdateQueued)
+        {
+            chunk.ViewerCount++;
+            return;
+        }
+
+        chunk.ViewerCount = 1;
+        chunk.UpdateQueued = true;
+        (chunk.Dirty ? _dirtyChunks : _cleanChunks).Add(chunk);
     }
 
     /// <summary>
     /// Get all viewers for a given session. This is required to get a list of visible chunks.
     /// </summary>
-    private void GetSessionViewers(PvsSession pvsSession)
+    private void CollectViewers(PvsSession data)
     {
-        var session = pvsSession.Session;
-        if (session.Status != SessionStatus.InGame)
-        {
-            pvsSession.Viewers = Array.Empty<Entity<TransformComponent, EyeComponent?>>();
-            return;
-        }
-
-        // The majority of players will have no view subscriptions
-        if (session.ViewSubscriptions.Count == 0)
-        {
-            if (session.AttachedEntity is not {} attached)
-            {
-                pvsSession.Viewers = Array.Empty<Entity<TransformComponent, EyeComponent?>>();
-                return;
-            }
-
-            Array.Resize(ref pvsSession.Viewers, 1);
-            pvsSession.Viewers[0] = (attached, Transform(attached), _eyeQuery.CompOrNull(attached));
-            return;
-        }
-
-        var count = session.ViewSubscriptions.Count;
-        var i = 0;
-        if (session.AttachedEntity is { } local)
-        {
-            if (!session.ViewSubscriptions.Contains(local))
-                count += 1;
-
-            Array.Resize(ref pvsSession.Viewers, count);
-
-            // Attached entity is always the first viewer, to prioritize it and help reduce pop-in for the "main" eye.
-            pvsSession.Viewers[i++] = (local, Transform(local), _eyeQuery.CompOrNull(local));
-        }
+        data.Viewers.Clear();
+        data.ViewSlice = 1;
+        data.ExtraSlices?.Clear();
+        data.VisMask = EyeComponent.DefaultVisibilityMask;
+        var session = data.Session;
+        if (_viewCacheEnabled && session.AttachedEntity != null && session.ViewSubscriptions.Count == 0)
+            data.ViewCache ??= new PvsViewCache();
         else
-        {
-            Array.Resize(ref pvsSession.Viewers, count);
-        }
+            data.ViewCache = null;
+        if (session.Status != SessionStatus.InGame)
+            return;
 
-        foreach (var ent in session.ViewSubscriptions)
-        {
-            if (ent != session.AttachedEntity)
-                pvsSession.Viewers[i++] =  (ent, Transform(ent), _eyeQuery.CompOrNull(ent));
-        }
+        // Always prioritize the attached eye, even when it is also subscribed.
+        var attached = session.AttachedEntity;
+        if (attached is { } local)
+            AddViewer(data, local);
 
-        DebugTools.AssertEqual(i, pvsSession.Viewers.Length);
+        foreach (var uid in session.ViewSubscriptions)
+        {
+            if (uid != attached)
+                AddViewer(data, uid);
+        }
     }
 
     private void ProcessVisibleChunks()
     {
-        using var _= Histogram.WithLabels("Update Chunks & Overrides").NewTimer();
+        using var _ = new ServerTimer(UpdateChunksTime);
+        if (_dirtyChunks.Count == 0)
+        {
+            UpdateCleanChunks();
+            CacheGlobalOverrides();
+            return;
+        }
+
         var task = _parallelMgr.Process(_chunkJob, _chunkJob.Count);
 
         UpdateCleanChunks();
@@ -260,6 +277,7 @@ internal sealed partial class PvsSystem
                 _chunks.Remove(location);
                 throw;
             }
+            _chunkRevision++;
             _chunkSets.GetOrNew(location.Uid).Add(location);
         }
 
@@ -286,6 +304,7 @@ internal sealed partial class PvsSystem
         if (chunk.Children.Count > 0 || chunk.AttachedChunkEntity != null)
             return;
 
+        _chunkRevision++;
         _chunks.Remove(old);
         _chunkPool.Return(chunk);
         _chunkSets[old.Uid].Remove(old);
@@ -332,6 +351,7 @@ internal sealed partial class PvsSystem
                 throw;
             }
 
+            _chunkRevision++;
             _chunkSets.GetOrNew(location.Uid).Add(location);
         }
 
@@ -366,6 +386,7 @@ internal sealed partial class PvsSystem
         if (chunk.Children.Count > 0)
             return;
 
+        _chunkRevision++;
         _chunks.Remove(old);
         _chunkPool.Return(chunk);
         if (_chunkSets.TryGetValue(old.Uid, out var locations))
@@ -413,6 +434,7 @@ internal sealed partial class PvsSystem
 
         DebugTools.Assert(_chunks.Values.All(x => locations.Contains(x.Location) || x.Root.Owner != root));
 
+        _chunkRevision++;
         foreach (var loc in locations)
         {
             if (_chunks.Remove(loc, out var chunk))

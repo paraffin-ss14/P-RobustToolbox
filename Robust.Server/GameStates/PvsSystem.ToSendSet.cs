@@ -17,16 +17,19 @@ internal sealed partial class PvsSystem
     /// </summary>
     private void AddPvsChunks(PvsSession pvsSession)
     {
+        var checkedPrefix = false;
         foreach (var (chunk, distance) in CollectionsMarshal.AsSpan(pvsSession.Chunks))
         {
-            AddPvsChunk(chunk, distance, pvsSession);
+            if (AddPvsChunk(chunk, distance, pvsSession, ref checkedPrefix))
+                break;
         }
     }
 
     /// <summary>
     /// Add all entities on a given PVS chunk to a clients game-state.
     /// </summary>
-    private void AddPvsChunk(PvsChunk chunk, float distance, PvsSession session)
+    /// <returns>True when no further chunk can add any entities this tick.</returns>
+    private bool AddPvsChunk(PvsChunk chunk, float distance, PvsSession session, ref bool checkedPrefix)
     {
         // Each root nodes should simply be a map or a grid entity.
         DebugTools.Assert(Exists(chunk.Root), $"Chunk root does not exist!");
@@ -34,15 +37,14 @@ internal sealed partial class PvsSystem
         DebugTools.Assert(HasComp<MapComponent>(chunk.Root) || HasComp<MapGridComponent>(chunk.Root));
 
         var fromTick = session.FromTick;
-        var mask = session.VisMask;
 
         // Send the map.
         if (!AddEntity(session, chunk.Map, fromTick))
-            return;
+            return false;
 
         // Send the grid
         if (chunk.Map.Owner != chunk.Root.Owner && !AddEntity(session, chunk.Root, fromTick))
-            return;
+            return false;
 
         // Get the number of entities to send (i.e., basic LOD restrictions)
         // We add chunk-size here so that its consistent with the normal PVS range setting.
@@ -52,29 +54,98 @@ internal sealed partial class PvsSystem
             ? chunk.Contents.Count
             : chunk.LodCounts[0];
 
-        // Send entities on the chunk.
+        var toTick = _gameTiming.CurTick;
         var span = CollectionsMarshal.AsSpan(chunk.Contents)[..count];
+        if (chunk.Dense is { } dense && count >= PvsDenseChunk.BlockSize)
+        {
+            var history = session.ToSend!;
+            var data = session.DataMemory.GetSpan();
+            var previous = toTick - 1;
+            var offset = 0;
+            const int size = PvsDenseChunk.BlockSize;
+            for (; offset <= count - size; offset += size)
+            {
+                // With no budget, only entities sent last tick can still be added.
+                // Compare exact indices, including all forced and overridden entities.
+                // Once the prefix differs, appending more cannot fix it.
+                if (!checkedPrefix && session.Budget.Exhausted && session.LastSent is { } last &&
+                    history.Count >= last.PreviouslySent.Indices.Length)
+                {
+                    checkedPrefix = true;
+                    if (last.PreviouslySent.MatchesPrefix(history))
+                        return true;
+                }
+
+                var (mask, modified) = dense.Blocks[offset / size];
+                var end = offset + size;
+                var i = offset;
+                if (modified <= fromTick && (mask & session.VisMask) == mask && fromTick != GameTick.Zero)
+                {
+                    // The chunk is unchanged for this baseline. Only the player's
+                    // own visibility and ack history can still require a state.
+                    for (; i < end; i++)
+                    {
+                        var index = dense.Indices[i];
+                        ref var entry = ref data[index.Index];
+                        if (entry.LastSeen != previous || entry.EntityLastAcked != fromTick ||
+                            entry.LastLeftView >= fromTick)
+                            break;
+                        entry.LastSeen = toTick;
+                        history.Add(index);
+                    }
+                }
+                if (i < end)
+                    AddChunkRange(span[i..end], session, fromTick, toTick);
+            }
+            span = span[offset..];
+        }
+
+        if (!span.IsEmpty)
+            AddChunkRange(span, session, fromTick, toTick);
+        return false;
+    }
+
+    private void AddChunkRange(Span<PvsChunk.ChunkEntity> span, PvsSession session, GameTick fromTick, GameTick toTick)
+    {
+        var mask = session.VisMask;
+        var previous = toTick - 1;
+        var history = session.ToSend!;
+        var metadata = _metadataMemory.GetSpan();
+        var memory = session.DataMemory.GetSpan();
         foreach (ref var ent in span)
         {
-            ref var meta = ref _metadataMemory.GetRef(ent.Ptr.Index);
+            ref var meta = ref metadata[ent.Ptr.Index];
             meta.Validate(ent.Meta);
-            if ((mask & meta.VisMask) == meta.VisMask)
-                AddEntity(session, ref ent, ref meta, fromTick);
+            if ((mask & meta.VisMask) != meta.VisMask || !session.SeesSlice(meta.Slice))
+                continue;
+
+            // A continuously visible, acknowledged entity with no changes
+            // only needs to extend the send history. LastLeftView < fromTick
+            // also excludes a zero baseline (including full-state requests).
+            ref var data = ref memory[ent.Ptr.Index];
+            if (data.LastSeen == previous && data.EntityLastAcked == fromTick &&
+                data.LastLeftView < fromTick && meta.LastModifiedTick <= fromTick &&
+                meta.LifeStage < EntityLifeStage.Terminating)
+            {
+                data.LastSeen = toTick;
+                history.Add(ent.Ptr);
+                continue;
+            }
+
+            AddEntity(session, ref ent, ref meta, fromTick, toTick);
         }
     }
 
     /// <summary>
     /// Attempt to add an entity to the to-send lists, while respecting pvs budgets.
     /// </summary>
-    /// <returns>Returns false if the entity would exceed the client's PVS budget.</returns>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void AddEntity(PvsSession session, ref PvsChunk.ChunkEntity ent, ref PvsMetadata meta,
-        GameTick fromTick)
+        GameTick fromTick, GameTick toTick)
     {
-        DebugTools.Assert(fromTick < _gameTiming.CurTick);
+        DebugTools.Assert(fromTick < toTick);
         ref var data = ref session.DataMemory.GetRef(ent.Ptr.Index);
 
-        if (data.LastSeen == _gameTiming.CurTick)
+        if (data.LastSeen == toTick)
             return;
 
         if (meta.LifeStage >= EntityLifeStage.Terminating)
@@ -83,12 +154,12 @@ internal sealed partial class PvsSystem
             return;
         }
 
-        var (entered,budgetExceeded) = IsEnteringPvsRange(ref data, fromTick, ref session.Budget);
+        var (entered, budgetExceeded) = IsEnteringPvsRange(ref data, fromTick, toTick, ref session.Budget);
 
         if (budgetExceeded)
             return;
 
-        data.LastSeen = _gameTiming.CurTick;
+        data.LastSeen = toTick;
         session.ToSend!.Add(ent.Ptr);
 
         if (session.RequestedFull)
@@ -122,13 +193,14 @@ internal sealed partial class PvsSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool AddEntity(PvsSession session, Entity<MetaDataComponent> entity, GameTick fromTick)
     {
-        DebugTools.Assert(fromTick < _gameTiming.CurTick);
+        var toTick = _gameTiming.CurTick;
+        DebugTools.Assert(fromTick < toTick);
         ref var data = ref session.DataMemory.GetRef(entity.Comp.PvsData.Index);
 
-        if (data.LastSeen == _gameTiming.CurTick)
+        if (data.LastSeen == toTick)
             return true;
 
-        var (entered,budgetExceeded) = IsEnteringPvsRange(ref data, fromTick, ref session.Budget);
+        var (entered, budgetExceeded) = IsEnteringPvsRange(ref data, fromTick, toTick, ref session.Budget);
 
         if (budgetExceeded)
             return false;
@@ -160,7 +232,7 @@ internal sealed partial class PvsSystem
             return false;
         }
 
-        data.LastSeen = _gameTiming.CurTick;
+        data.LastSeen = toTick;
         session.ToSend!.Add(entity.Comp.PvsData);
 
         // TODO PVS PERFORMANCE
@@ -202,14 +274,15 @@ internal sealed partial class PvsSystem
     /// This method will also check that the player's PVS entry budget is not being exceeded.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private (bool Entering, bool BudgetExceeded) IsEnteringPvsRange(
+    private static (bool Entering, bool BudgetExceeded) IsEnteringPvsRange(
         ref PvsData data,
         GameTick fromTick,
+        GameTick toTick,
         ref PvsBudget budget)
     {
         var enteredSinceLastSent = fromTick == GameTick.Zero
                                    || data.LastSeen == GameTick.Zero
-                                   || data.LastSeen != _gameTiming.CurTick - 1;
+                                   || data.LastSeen != toTick - 1;
 
         var entering = enteredSinceLastSent
                       || data.EntityLastAcked == GameTick.Zero
@@ -225,9 +298,7 @@ internal sealed partial class PvsSystem
             // Entities that entered in earlier states and aren't acked yet get resent regardless. Only hold back new
             // ones while too many are still unacked, which keeps state sizes bounded during a burst on high ping.
             // This is typically how games do it but also we're a lot laggier / heavier than a normal game (for nowTM).
-            if (budget.NewCount >= budget.NewLimit
-                || budget.EnterCount >= budget.EnterLimit
-                || budget.UnackedEnterCarried + budget.EnterCount >= budget.UnackedEnterLimit)
+            if (budget.Exhausted)
             {
                 return (entering, true);
             }

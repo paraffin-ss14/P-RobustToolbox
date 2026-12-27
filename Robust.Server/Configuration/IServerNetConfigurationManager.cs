@@ -16,4 +16,7 @@ public interface IServerNetConfigurationManager : INetConfigurationManager
     /// </summary>
     /// <param name="client">Client's NetChannel to sync replicated CVars with.</param>
     void SyncConnectingClient(INetChannel client);
+
+    /// <summary>Read two per-channel settings under one configuration lock.</summary>
+    internal (T, T) GetClientCVars<T>(INetChannel channel, CVarDef<T> first, CVarDef<T> second) where T : notnull;
 }

@@ -48,6 +48,8 @@ internal sealed class PvsChunk
     /// This already includes <see cref="Map"/>, <see cref="Root"/>, and <see cref="Children"/>
     /// </remarks>
     public readonly List<ChunkEntity> Contents = new();
+    public PvsDenseChunk? Dense;
+    public int ViewerCount;
 
     /// <summary>
     /// The unique location identifier for this chunk.
@@ -287,6 +289,7 @@ internal sealed class PvsChunk
 
     public void Wipe()
     {
+        Dense = null;
         Root = default;
         Map = default;
         Location = default;

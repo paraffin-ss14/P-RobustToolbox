@@ -100,3 +100,26 @@ hub_urls = "https://hub.spacestation14.com/"
 # (the auth server being the one which manages Space Station 14 accounts), you change it here.
 # server = https://auth.spacestation14.com/
 
+# Optional server-side performance controls. Defaults preserve the usual scheduling
+# and packet compression. A zero slow-tick threshold follows the current tick rate.
+[server_performance]
+# pvs_component_cache = false
+# pvs_view_cache = false
+# pvs_compact_history = false
+# pvs_dense_chunks = false
+# pvs_batch_deletions = false
+# adaptive_parallelism = false
+# parallel_threshold = 2
+# adaptive_compression = false
+# slow_tick_logging = false
+# slow_tick_threshold_ms = 0.0
+# allocation_profiling = false
+# extended_metrics = false
+# worker_load_metrics = false
+
+# Server-only 3D simulation. Existing 2D entities are not converted automatically.
+[physics3d]
+enabled = false
+# gravity = 9.81
+# workers = 1
+# slow_step_ms = 0.0

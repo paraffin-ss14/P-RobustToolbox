@@ -36,6 +36,27 @@ internal sealed partial class PlayerManager : SharedPlayerManager, IPlayerManage
 
     public BoundKeyMap KeyMap { get; private set; } = default!;
 
+    // Take one snapshot under the same lock as Sessions. The caller owns the buffer
+    // and must release the lock before running any game-state callbacks.
+    internal void CopyInGameSessions(List<ICommonSession> destination)
+    {
+        destination.Clear();
+        Lock.EnterReadLock();
+        try
+        {
+            destination.EnsureCapacity(InternalSessions.Count);
+            foreach (var session in InternalSessions.Values)
+            {
+                if (session.Status == SessionStatus.InGame)
+                    destination.Add(session);
+            }
+        }
+        finally
+        {
+            Lock.ExitReadLock();
+        }
+    }
+
     /// <inheritdoc />
     public override void Initialize(int maxPlayers)
     {
@@ -150,7 +171,7 @@ internal sealed partial class PlayerManager : SharedPlayerManager, IPlayerManage
         session.ConnectedTime = DateTime.UtcNow;
         SetStatus(session, SessionStatus.Connected);
 
-        var list = new List<SessionState>();
+        var list = new List<SessionState>(players.Length);
         foreach (var client in players)
         {
             var info = new SessionState

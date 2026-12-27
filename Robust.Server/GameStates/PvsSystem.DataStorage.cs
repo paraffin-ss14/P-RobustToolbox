@@ -128,16 +128,21 @@ internal sealed partial class PvsSystem
 
         WaitDeletionTask();
 
+        _deletions.Clear();
+        _deletionCount = 0;
         _incomingReturns.Clear();
         _pendingReturns.Clear();
         _deletionJob.ToClear.Clear();
         _assignedEnts.Clear();
+        _slices.Clear();
 
         // Remove all pointers stored in any player's PVS send-histories. Required to avoid accidentally writing to
         // invalid bits of memory while processing late game-state acks. This also forces all players to receive a full
         // game state, in lieu of sending the required PVS leave messages.
         foreach (var session in PlayerData.Values)
         {
+            session.DeletionHistory.Clear();
+            session.ViewCache = null;
             session.DataMemory.Clear();
             ForceFullState(session);
         }
@@ -210,13 +215,13 @@ internal sealed partial class PvsSystem
     /// Clear all of this entity' PvsData entries. This effectively means that PVS will act as if no player
     /// had never been sent information about this entity. Used when returning the entity's index back to the free list.
     /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void ClearEntityPvsData(PvsIndex index)
+    private void ClearEntityPvsData(ReadOnlySpan<PvsIndex> indices)
     {
-        foreach (var playerData in PlayerData.Values)
+        foreach (var session in PlayerData.Values)
         {
-            ref var entry = ref playerData.DataMemory.GetRef(index.Index);
-            entry = default;
+            var data = session.DataMemory.GetSpan();
+            foreach (var index in indices)
+                data[index.Index] = default;
         }
     }
 
@@ -274,9 +279,7 @@ internal sealed partial class PvsSystem
         metadata.VisMask = meta.VisibilityMask;
         metadata.LifeStage = meta.EntityLifeStage;
         metadata.IsChunkEntity = false;
-#if DEBUG
-        metadata.Marker = uint.MaxValue;
-#endif
+        metadata.Slice = 0;
     }
 
     /// <summary>
@@ -326,6 +329,7 @@ internal sealed partial class PvsSystem
 
         WaitDeletionTask();
 
+        FlushSessionDeletions();
         _lastReturn = curTick;
 
         foreach (var index in CollectionsMarshal.AsSpan(_deletionJob.ToClear))
@@ -349,14 +353,12 @@ internal sealed partial class PvsSystem
 
         if (_deletionJob.ToClear.Count > 16)
         {
+            _deletionJob.BlockSize = _batchDeletions && _deletionJob.ToClear.Count >= 2048 ? 512 : 32;
             _deletionTask = _parallelManager.Process(_deletionJob, _deletionJob.Count);
             return;
         }
 
-        foreach (var index in CollectionsMarshal.AsSpan(_deletionJob.ToClear))
-        {
-            ClearEntityPvsData(index);
-        }
+        ClearEntityPvsData(CollectionsMarshal.AsSpan(_deletionJob.ToClear));
     }
 
     private void ReturnEntity(PvsIndex index)
@@ -369,15 +371,17 @@ internal sealed partial class PvsSystem
 
     private record struct PvsDeletionsJob(PvsSystem _pvs) : IParallelRobustJob
     {
-        public int BatchSize => 8;
+        public int BlockSize = 32;
+        public int BatchSize => 1;
         private PvsSystem _pvs = _pvs;
         public List<PvsIndex> ToClear = new();
 
-        public int Count => ToClear.Count;
+        public int Count => (ToClear.Count + BlockSize - 1) / BlockSize;
 
         public void Execute(int index)
         {
-            _pvs.ClearEntityPvsData(ToClear[index]);
+            var start = index * BlockSize;
+            _pvs.ClearEntityPvsData(CollectionsMarshal.AsSpan(ToClear).Slice(start, Math.Min(BlockSize, ToClear.Count - start)));
         }
     }
 }

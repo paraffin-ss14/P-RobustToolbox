@@ -1,5 +1,6 @@
 using System;
-using Prometheus;
+using Stopwatch = System.Diagnostics.Stopwatch;
+using Robust.Server.DataMetrics;
 using Robust.Shared.Log;
 using Robust.Shared.Network;
 using Robust.Shared.Network.Messages;
@@ -18,6 +19,9 @@ internal sealed partial class PvsSystem
     private void SendStates()
     {
         DebugTools.AssertNull(_sendTask);
+        if (_sessions.Length == 0)
+            return;
+
         _sendTick = _gameTiming.CurTick;
 
         if (_async)
@@ -26,7 +30,7 @@ internal sealed partial class PvsSystem
             return;
         }
 
-        using var _ = Histogram.WithLabels("Send States").NewTimer();
+        using var _ = new ServerTimer(SendTime);
         _parallelManager.ProcessNow(_sendJob, _sendJob.Count);
     }
 
@@ -39,20 +43,49 @@ internal sealed partial class PvsSystem
         // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
         if (data.Session.Channel is not DummyChannel)
         {
-            if (!data.Session.Channel.IsConnected)
+            if (stateStream == null || !data.Session.Channel.IsConnected)
                 return;
 
-            DebugTools.AssertNotNull(stateStream);
-            using var payload = ZStdPayload.Create(stateStream, ctx, MsgState.CompressionThreshold);
+            var start = _extendedMetrics ? Stopwatch.GetTimestamp() : 0;
+            var sample = _adaptiveCompression && stateStream.Length is > MsgState.CompressionThreshold and <= 768;
+            var skip = sample && data.SmallPacketCooldown > 0;
+            using var payload = ZStdPayload.Create(stateStream, ctx, skip ? 768 : MsgState.CompressionThreshold);
+            if (start != 0)
+                CompressTime.Observe(Stopwatch.GetElapsedTime(start).TotalSeconds);
+
+            if (skip)
+            {
+                data.SmallPacketCooldown--;
+                if (_measurePayloads)
+                    SkippedCompression.Inc();
+            }
+            else if (sample && payload.CompressedLength * 100 >= payload.UncompressedLength * 95)
+            {
+                // Retry after eight small updates. Large states always use the configured Zstd level.
+                data.SmallPacketCooldown = 8;
+            }
             var msg = new MsgState
             {
                 Payload = payload,
                 ForceSendReliably = data.ForceSendReliably
             };
 
+            if (start != 0)
+                start = Stopwatch.GetTimestamp();
             _netMan.ServerSendMessage(msg, data.Session.Channel);
+            if (start != 0)
+                DispatchTime.Observe(Stopwatch.GetElapsedTime(start).TotalSeconds);
             // The channel can disconnect between our check and the network manager's check.
-            if (msg.HasWritten && msg.ShouldSendReliably())
+            if (!msg.HasWritten)
+                return;
+
+            if (_measurePayloads)
+            {
+                StateBytes.Inc(payload.UncompressedLength);
+                PayloadBytes.Inc(payload.EncodedSize);
+            }
+
+            if (msg.ShouldSendReliably())
             {
                 // Previously we pretty much always sent states reliably (due to size) which means any lost
                 // fragments meant the client choked as we have already assumed the lastreceivedack works so we had to wait
@@ -86,7 +119,9 @@ internal sealed partial class PvsSystem
         public void Execute(int index)
         {
             var data = _pvs._sessions[index];
-            var resource = _pvs._threadResourcesPool.Get();
+            // A runtime compression-level change can replace the pool while we're sending.
+            var pool = _pvs._threadResourcesPool;
+            var resource = pool.Get();
 
             try
             {
@@ -101,7 +136,7 @@ internal sealed partial class PvsSystem
             }
             finally
             {
-                _pvs._threadResourcesPool.Return(resource);
+                pool.Return(resource);
             }
         }
     }

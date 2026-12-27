@@ -1,10 +1,7 @@
 using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
 using System.Threading;
-using Prometheus;
+using Robust.Server.DataMetrics;
 using Robust.Shared.Enums;
-using Robust.Shared.GameObjects;
 using Robust.Shared.Log;
 using Robust.Shared.Player;
 using Robust.Shared.Threading;
@@ -39,15 +36,12 @@ internal sealed partial class PvsSystem
     /// <summary>
     ///     Processes queued client acks in parallel
     /// </summary>
-    /// <param name="histogram"></param>
     private WaitHandle? ProcessQueuedAcks()
     {
         // ProcessDisconnections has already waited for the send job and this runs on the game thread too sooo.
         // ReSharper disable InconsistentlySynchronizedField
         if (PendingAcks.Count == 0)
             return null;
-
-        _toAck.Clear();
 
         foreach (var session in PendingAcks)
         {
@@ -58,9 +52,12 @@ internal sealed partial class PvsSystem
         PendingAcks.Clear();
         // ReSharper restore InconsistentlySynchronizedField
 
+        if (_toAck.Count == 0)
+            return null;
+
         if (!_async)
         {
-            using var _= Histogram.WithLabels("Process Acks").NewTimer();
+            using var _ = new ServerTimer(AckTime);
             _parallelManager.ProcessNow(_ackJob, _ackJob.Count);
             return null;
         }
@@ -112,32 +109,42 @@ internal sealed partial class PvsSystem
     private void ProcessQueuedAck(PvsSession session)
     {
         var ackedTick = session.LastReceivedAck;
-        List<PvsIndex>? ackedEnts;
+        PvsHistory ackedEnts;
+        var release = false;
 
         if (session.Overflow != null && session.Overflow.Value.Tick <= ackedTick)
         {
             var (overflowTick, overflowEnts) = session.Overflow.Value;
             session.Overflow = null;
             ackedEnts = overflowEnts;
+            release = true;
 
             // Even though the acked tick might be newer, we have no guarantee that the client received the cached tick,
             // so discard it unless they happen to be equal.
             if (overflowTick != ackedTick)
             {
-                _entDataListPool.Return(overflowEnts);
-                DebugTools.Assert(!session.PreviouslySent.Values.Contains(overflowEnts));
+                overflowEnts.Release(_entDataListPool);
                 return;
             }
         }
         else if (!session.PreviouslySent.TryGetValue(ackedTick, out ackedEnts))
             return;
 
-        foreach (ref var intPtr in CollectionsMarshal.AsSpan(ackedEnts))
+        try
         {
-            ref var data = ref session.DataMemory.GetRef(intPtr.Index);
-            DebugTools.AssertNotEqual(data.LastSeen, GameTick.Zero);
-            DebugTools.Assert(data.LastSeen >= ackedTick); // LastSent may equal ackedTick if the packet was sent reliably.
-            data.EntityLastAcked = ackedTick;
+            var dataMemory = session.DataMemory.GetSpan();
+            foreach (var index in ackedEnts.Indices)
+            {
+                ref var data = ref dataMemory[index.Index];
+                DebugTools.AssertNotEqual(data.LastSeen, GameTick.Zero);
+                DebugTools.Assert(data.LastSeen >= ackedTick);
+                data.EntityLastAcked = ackedTick;
+            }
+        }
+        finally
+        {
+            if (release)
+                ackedEnts.Release(_entDataListPool);
         }
 
         // The client acked a tick. If they requested a full state, this ack happened some time after that, so we can safely set this to false

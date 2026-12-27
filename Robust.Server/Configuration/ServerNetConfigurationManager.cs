@@ -43,11 +43,23 @@ internal sealed partial class ServerNetConfigurationManager : NetConfigurationMa
     public override T GetClientCVar<T>(INetChannel channel, string name)
     {
         using var _ = Lock.ReadGuard();
+        _replicatedCVars.TryGetValue(channel, out var values);
+        return ReadClientCVar<T>(values, name);
+    }
 
+    (T, T) IServerNetConfigurationManager.GetClientCVars<T>(INetChannel channel, CVarDef<T> first, CVarDef<T> second)
+    {
+        using var _ = Lock.ReadGuard();
+        _replicatedCVars.TryGetValue(channel, out var values);
+        return (ReadClientCVar<T>(values, first.Name), ReadClientCVar<T>(values, second.Name));
+    }
+
+    private T ReadClientCVar<T>(Dictionary<string, object>? values, string name)
+    {
         if (!_configVars.TryGetValue(name, out var cVar) || !cVar.Registered)
             throw new InvalidConfigurationException($"Trying to get unregistered variable '{name}'");
 
-        if (_replicatedCVars.TryGetValue(channel, out var clientCVars) && clientCVars.TryGetValue(name, out var value))
+        if (values != null && values.TryGetValue(name, out var value))
         {
             return (T)value;
         }

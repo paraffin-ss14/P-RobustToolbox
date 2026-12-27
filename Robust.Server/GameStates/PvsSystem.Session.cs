@@ -6,7 +6,6 @@ using System.Runtime.InteropServices;
 using Robust.Shared.Enums;
 using Robust.Shared.GameObjects;
 using Robust.Shared.GameStates;
-using Robust.Shared.Map;
 using Robust.Shared.Player;
 using Robust.Shared.Timing;
 using Robust.Shared.Utility;
@@ -23,7 +22,7 @@ internal sealed partial class PvsSystem
 
     internal readonly Dictionary<ICommonSession, PvsSession> PlayerData = new();
 
-    private List<ICommonSession> _disconnected = new();
+    private readonly List<ICommonSession> _disconnected = new();
 
     private PvsSession GetOrNewPvsSession(ICommonSession session)
     {
@@ -74,13 +73,11 @@ internal sealed partial class PvsSystem
         if (session.FromTick == GameTick.Zero)
             return;
         var history = session.DeletionHistory;
-        var acked = 0;
-        while (acked < history.Count && history[acked].Tick <= session.FromTick)
-        {
-            acked++;
-        }
+        if (history.Count == 0 && _deletions.Count == 0)
+            return;
 
-        history.RemoveRange(0, acked);
+        while (history.TryPeek(out var deleted) && deleted.Tick <= session.FromTick)
+            history.Dequeue();
 
         if (CullingEnabled && !session.DisableCulling)
         {
@@ -93,10 +90,10 @@ internal sealed partial class PvsSystem
         }
 
         // Replays and sessions without culling don't track which entities they were sent.
-        for (var i = 0; i < _deletedTick.Count; i++)
+        foreach (var (tick, entity) in _deletions)
         {
-            if (_deletedTick[i] > session.FromTick)
-                session.Deletions.Add(_deletedEntities[i]);
+            if (tick > session.FromTick)
+                session.Deletions.Add(entity);
         }
     }
 
@@ -112,27 +109,29 @@ internal sealed partial class PvsSystem
         session.FromTick = session.RequestedFull ? GameTick.Zero : session.LastReceivedAck;
         session.LastInput = _input.GetLastInputCommand(session.Session);
         session.LastMessage = _netEntMan.GetLastMessageSequence(session.Session);
-        session.VisMask = EyeComponent.DefaultVisibilityMask;
-
-        // Update visibility masks & viewer positions
-        // TODO PVS do this before sending state.
-        // I,e, we already enumerate over all eyes when computing visible chunks.
-        Span<(MapCoordinates pos, float scale)> positions = stackalloc (MapCoordinates, float)[session.Viewers.Length];
-        int i = 0;
-        foreach (var viewer in session.Viewers)
-        {
-            if (viewer.Comp2 != null)
-                session.VisMask |= viewer.Comp2.VisibilityMask;
-
-            var mapCoordinates = _transform.GetMapCoordinates(viewer.Owner, viewer.Comp1);
-            mapCoordinates = mapCoordinates.Offset(viewer.Comp2?.Offset ?? Vector2.Zero);
-            var scale = MathF.Max((viewer.Comp2?.PvsScale ?? 1), 0.1f);
-            positions[i++] = (mapCoordinates, scale);
-        }
+        session.LastSent = null;
 
         if (!CullingEnabled || session.DisableCulling)
             return;
 
+        var cache = session.Viewers.Count == 1 && session.ChunkSet.Count is > 1 and <= 256
+            ? session.ViewCache
+            : null;
+        if (cache == null || !cache.TryRestore(session, _chunkRevision))
+        {
+            RankChunks(session);
+            cache?.Save(session, _chunkRevision);
+        }
+
+        session.ToSend = _entDataListPool.Get();
+
+        if (session.PreviouslySent.TryGetValue(_gameTiming.CurTick - 1, out var lastSent))
+            session.LastSent = (_gameTiming.CurTick, lastSent);
+    }
+
+    private static void RankChunks(PvsSession session)
+    {
+        var viewers = CollectionsMarshal.AsSpan(session.Viewers);
         var chunkSet = session.ChunkSet;
         var chunks = session.Chunks;
         var distances = session.ChunkDistanceSq;
@@ -144,7 +143,7 @@ internal sealed partial class PvsSystem
         chunks.EnsureCapacity(chunkSet.Count);
 
         // Assemble list of chunks and their distances to the nearest eye.
-        foreach(var chunk in chunkSet)
+        foreach (var chunk in chunkSet)
         {
             var dist = float.MaxValue;
             var chebDist = float.MaxValue;
@@ -152,7 +151,7 @@ internal sealed partial class PvsSystem
             DebugTools.Assert(!chunk.UpdateQueued);
             DebugTools.Assert(!chunk.Dirty);
 
-            foreach (var (pos, scale) in positions)
+            foreach (var (_, pos, scale) in viewers)
             {
                 if (pos.MapId != chunk.Position.MapId)
                     continue;
@@ -170,12 +169,8 @@ internal sealed partial class PvsSystem
         }
 
         // Sort chunks based on distances
-        CollectionsMarshal.AsSpan(distances).Sort(CollectionsMarshal.AsSpan(chunks));
-
-        session.ToSend = _entDataListPool.Get();
-
-        if (session.PreviouslySent.TryGetValue(_gameTiming.CurTick - 1, out var lastSent))
-            session.LastSent = (_gameTiming.CurTick, lastSent);
+        if (chunks.Count > 1)
+            CollectionsMarshal.AsSpan(distances).Sort(CollectionsMarshal.AsSpan(chunks));
     }
 
     private void OnPlayerStatusChanged(object? sender, SessionStatusEventArgs e)
@@ -194,7 +189,7 @@ internal sealed partial class PvsSystem
         foreach (var (tick, sent) in old.OrderBy(x => x.Key))
         {
             if (session.PreviouslySent.Add(tick, sent, out var removed))
-                _entDataListPool.Return(removed.Value.Value);
+                removed.Value.Value.Release(_entDataListPool);
         }
     }
 
@@ -203,12 +198,12 @@ internal sealed partial class PvsSystem
         session.StateStream = null;
 
         if (session.Overflow != null)
-            _entDataListPool.Return(session.Overflow.Value.SentEnts);
+            session.Overflow.Value.SentEnts.Release(_entDataListPool);
         session.Overflow = null;
 
         foreach (var visSet in session.PreviouslySent.Values)
         {
-            _entDataListPool.Return(visSet);
+            visSet.Release(_entDataListPool);
         }
 
         session.PreviouslySent.Clear();

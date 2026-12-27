@@ -44,6 +44,7 @@ namespace Robust.Server.Physics
         /// </summary>
         private readonly HashSet<ICommonSession> _subscribedSessions = new();
 
+        private readonly HashSet<ChunkSplitNode> _firstIsland = new();
         private readonly Queue<ChunkSplitNode> _splitFrontier = new(4);
         private readonly List<HashSet<ChunkSplitNode>> _splitGrids = new(1);
         private readonly Dictionary<HashSet<ChunkSplitNode>, int> _splitGridSizes = new();
@@ -255,11 +256,32 @@ namespace Robust.Server.Physics
                 return;
             }
 
-            _isSplitting = true;
-            Log.Debug($"Started split check for {ToPrettyString(uid)}");
-            _splitFrontier.Clear();
-            _splitGrids.Clear();
+            if (dirtyNodes.Count < 2)
+            {
+                SendNodeDebug(uid);
+                return;
+            }
 
+            _isSplitting = true;
+            try
+            {
+                FindAndSplitGrids(uid, dirtyNodes, grid, splitComp);
+            }
+            finally
+            {
+                _splitGrids.Clear();
+                _splitGridSizes.Clear();
+                _splitFrontier.Clear();
+                _firstIsland.Clear();
+                _isSplitting = false;
+            }
+
+            SendNodeDebug(uid);
+        }
+
+        private void FindAndSplitGrids(EntityUid uid, HashSet<ChunkSplitNode> dirtyNodes,
+            MapGridComponent grid, GridSplitNodeComponent splitComp)
+        {
             while (dirtyNodes.Count > 0)
             {
                 var originEnumerator = dirtyNodes.GetEnumerator();
@@ -267,14 +289,15 @@ namespace Robust.Server.Physics
                 var origin = originEnumerator.Current;
                 originEnumerator.Dispose();
                 _splitFrontier.Enqueue(origin);
-                var foundSplits = new HashSet<ChunkSplitNode>
-                {
-                    origin
-                };
+                var foundSplits = _splitGrids.Count == 0 ? _firstIsland : new HashSet<ChunkSplitNode>();
+                foundSplits.Add(origin);
 
                 while (_splitFrontier.TryDequeue(out var split))
                 {
-                    dirtyNodes.Remove(split);
+                    // Once the first island contains every seed, no other island
+                    // can be produced by this check. Don't walk the rest of the ship.
+                    if (dirtyNodes.Remove(split) && dirtyNodes.Count == 0 && _splitGrids.Count == 0)
+                        return;
 
                     foreach (var neighbor in split.Neighbors)
                     {
@@ -450,12 +473,6 @@ namespace Robust.Server.Physics
 
                 Log.Debug($"Split {grids.Count} grids in {sw.Elapsed}");
             }
-
-            _splitGrids.Clear();
-            _splitFrontier.Clear();
-            Log.Debug($"Stopped split check for {ToPrettyString(uid)}");
-            _isSplitting = false;
-            SendNodeDebug(oldGridUid);
         }
 
         private void GenerateSplitNodes(EntityUid gridUid, MapGridComponent grid)
@@ -483,62 +500,44 @@ namespace Robust.Server.Physics
                 Chunk = chunk,
             };
 
-            var tiles = new HashSet<Vector2i>(chunk.FilledTiles);
-
-            for (var x = 0; x < chunk.ChunkSize; x++)
+            // Each tile can enter the frontier only once. The normal 16x16
+            // chunk needs 256 bytes of flags and at most 256 integer indices.
+            var size = (int) chunk.ChunkSize;
+            var count = checked(size * size);
+            Span<bool> remaining = count <= 1024 ? stackalloc bool[count] : new bool[count];
+            Span<int> frontier = count <= 1024 ? stackalloc int[count] : new int[count];
+            for (var x = 0; x < size; x++)
             {
-                for (var y = 0; y < chunk.ChunkSize; y++)
-                {
-                    if (!chunk.GetTile((ushort) x, (ushort) y).IsEmpty)
-                        tiles.Add(new Vector2i(x, y));
-                }
+                for (var y = 0; y < size; y++)
+                    remaining[x * size + y] = !chunk.GetTile((ushort)x, (ushort)y).IsEmpty;
             }
 
-            var frontier = new Queue<Vector2i>();
-            var node = new ChunkSplitNode
+            // Preserve the original X-major order and neighbour traversal.
+            for (var origin = 0; origin < count; origin++)
             {
-                Group = group,
-            };
+                if (!remaining[origin])
+                    continue;
 
-            // Simple BFS search to get all of the nodes in the chunk.
-            while (tiles.Count > 0)
-            {
-                var originEnumerator = tiles.GetEnumerator();
-                originEnumerator.MoveNext();
-                var origin = originEnumerator.Current;
-                frontier.Enqueue(origin);
-                originEnumerator.Dispose();
-
-                // Just reuse the node if we couldn't use it last time.
-                // This is in case weh ave 1 chunk with 255 empty tiles and 1 valid tile.
-                if (node.Indices.Count > 0)
+                var node = new ChunkSplitNode { Group = group };
+                var tail = 1;
+                frontier[0] = origin;
+                remaining[origin] = false;
+                for (var head = 0; head < tail; head++)
                 {
-                    node = new ChunkSplitNode
-                    {
-                        Group = group,
-                    };
-                }
-
-                tiles.Remove(origin);
-
-                // Check for valid neighbours and add them to the frontier.
-                while (frontier.TryDequeue(out var index))
-                {
-                    var tile = chunk.GetTile((ushort) index.X, (ushort) index.Y);
-                    if (tile.IsEmpty) continue;
-
+                    var offset = frontier[head];
+                    var index = new Vector2i(offset / size, offset % size);
                     node.AddIndex(index);
                     var enumerator = new NeighborEnumerator(chunk, index);
-
                     while (enumerator.MoveNext(out var neighbor))
                     {
-                        // Already iterated this tile before so just ignore it.
-                        if (!tiles.Remove(neighbor.Value)) continue;
-                        frontier.Enqueue(neighbor.Value);
+                        var next = neighbor.Value.X * size + neighbor.Value.Y;
+                        if (!remaining[next])
+                            continue;
+
+                        remaining[next] = false;
+                        frontier[tail++] = next;
                     }
                 }
-
-                if (node.Indices.Count == 0) continue;
 
                 node.CompactIndices();
                 group.Nodes.Add(node);
@@ -613,19 +612,14 @@ namespace Robust.Server.Physics
         /// </summary>
         internal override void CheckSplit(EntityUid gridEuid, MapChunk chunk, List<Box2i> rectangles, MapGridComponent? grid = null)
         {
-            if (!CanHaveSplitNodes(gridEuid))
+            if (_isSplitting || !CanHaveSplitNodes(gridEuid))
                 return;
 
-            HashSet<ChunkSplitNode> nodes;
-
+            var nodes = new HashSet<ChunkSplitNode>();
             if (chunk.FilledTiles == 0)
-            {
-                nodes = RemoveSplitNode(gridEuid, chunk);
-            }
+                Cleanup(gridEuid, chunk, nodes);
             else
-            {
-                nodes = GenerateSplitNode(gridEuid, chunk, grid);
-            }
+                GenerateSplitNode(gridEuid, chunk, nodes, grid);
 
             CheckSplits(gridEuid, nodes, grid);
         }
@@ -635,37 +629,20 @@ namespace Robust.Server.Physics
         /// </summary>
         internal override void CheckSplit(EntityUid gridEuid, Dictionary<MapChunk, List<Box2i>> mapChunks, List<MapChunk> removedChunks, MapGridComponent? grid = null)
         {
-            if (!CanHaveSplitNodes(gridEuid))
+            if (_isSplitting || !CanHaveSplitNodes(gridEuid))
                 return;
 
+            // Neighbouring chunks can dirty the same node. Accumulate directly
+            // in one set instead of allocating and merging one set per chunk.
             var nodes = new HashSet<ChunkSplitNode>();
-
             foreach (var chunk in removedChunks)
-            {
-                nodes.UnionWith(RemoveSplitNode(gridEuid, chunk));
-            }
+                Cleanup(gridEuid, chunk, nodes);
 
-            foreach (var (chunk, _) in mapChunks)
-            {
-                nodes.UnionWith(GenerateSplitNode(gridEuid, chunk, grid));
-            }
+            foreach (var chunk in mapChunks.Keys)
+                GenerateSplitNode(gridEuid, chunk, nodes, grid);
 
-            var toRemove = new ValueList<ChunkSplitNode>();
-
-            // Some of the neighbour nodes may have been added that were since deleted during the above enumeration
-            // e.g. if NodeA and NodeB both had their counts set to 0 and are neighbours then either might add
-            // the other to dirtynodes.
-            foreach (var node in nodes)
-            {
-                if (node.Indices.Count > 0) continue;
-                toRemove.Add(node);
-            }
-
-            foreach (var node in toRemove)
-            {
-                nodes.Remove(node);
-            }
-
+            // A later chunk may have removed one of the earlier neighbours.
+            nodes.RemoveWhere(static node => node.Indices.Count == 0);
             CheckSplits(gridEuid, nodes, grid);
         }
 
@@ -674,29 +651,10 @@ namespace Robust.Server.Physics
             return SplitAllowed && !_mapQuery.HasComponent(uid);
         }
 
-        /// <summary>
-        /// Removes this chunk from nodes and dirties its neighbours.
-        /// </summary>
-        private HashSet<ChunkSplitNode> RemoveSplitNode(EntityUid gridEuid, MapChunk chunk)
+        private void GenerateSplitNode(EntityUid gridEuid, MapChunk chunk,
+            HashSet<ChunkSplitNode> dirtyNodes, MapGridComponent? grid)
         {
-            if (_isSplitting) return new HashSet<ChunkSplitNode>();
-
-            var dirtyNodes = new HashSet<ChunkSplitNode>();
-
             Cleanup(gridEuid, chunk, dirtyNodes);
-            DebugTools.Assert(dirtyNodes.All(o => o.Group.Chunk != chunk));
-            return dirtyNodes;
-        }
-
-        /// <summary>
-        /// Re-adds this chunk to nodes and dirties its neighbours and itself.
-        /// </summary>
-        private HashSet<ChunkSplitNode> GenerateSplitNode(EntityUid gridEuid, MapChunk chunk, MapGridComponent? grid = null)
-        {
-            var dirtyNodes = RemoveSplitNode(gridEuid, chunk);
-
-            if (_isSplitting) return dirtyNodes;
-
             DebugTools.Assert(chunk.FilledTiles > 0);
 
             grid ??= _gridQuery.GetComponent(gridEuid);
@@ -707,8 +665,6 @@ namespace Robust.Server.Physics
             {
                 dirtyNodes.Add(chunkNode);
             }
-
-            return dirtyNodes;
         }
 
         /// <summary>

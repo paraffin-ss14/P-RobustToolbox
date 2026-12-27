@@ -73,6 +73,25 @@ namespace Robust.Server
                 Buckets = Histogram.ExponentialBuckets(0.000_01, 2, 13)
             });
 
+        private static readonly Histogram.Child InputTime = TickUsage.WithLabels("Inputs");
+        private static readonly Histogram.Child PreEngineTime = TickUsage.WithLabels("PreEngine");
+        private static readonly Histogram.Child NetworkedCVarTime = TickUsage.WithLabels("NetworkedCVar");
+        private static readonly Histogram.Child TimersTime = TickUsage.WithLabels("Timers");
+        private static readonly Histogram.Child AsyncTasksTime = TickUsage.WithLabels("AsyncTasks");
+        private static readonly Histogram.Child PostEngineTime = TickUsage.WithLabels("PostEngine");
+        private static readonly Histogram.Child GameStateTime = TickUsage.WithLabels("GameState");
+
+        private static readonly Histogram TickDuration = Metrics.CreateHistogram(
+            "robust_server_tick_duration_seconds",
+            "Wall time of a completed simulation tick including game state preparation, excluding input and sleep.",
+            new HistogramConfiguration
+            {
+                Buckets = [0.001, 0.002, 0.004, 0.008, 1d / 60, 0.025, 1d / 30, 0.05, 0.1, 0.25, 0.5, 1]
+            });
+
+        private static readonly Counter TickOverruns = Metrics.CreateCounter(
+            "robust_server_tick_overruns_total", "Completed simulation ticks exceeding the configured tick period.");
+
         [Dependency] private INetConfigurationManagerInternal _config = default!;
         [Dependency] private IServerEntityManager _entityManager = default!;
         [Dependency] private ILogManager _log = default!;
@@ -595,6 +614,7 @@ namespace Robust.Server
         /// </summary>
         private void LoadSettings()
         {
+            ConfigureTickDiagnostics();
             _config.OnValueChanged(CVars.NetTickrate, i =>
             {
                 var b = (ushort)i;
@@ -714,7 +734,7 @@ namespace Robust.Server
 
         private void Input(FrameEventArgs args)
         {
-            using var _ = TickUsage.WithLabels("Inputs").NewTimer();
+            using var _ = new ServerTimer(InputTime);
             _systemConsole.UpdateInput();
 
             _network.ProcessPackets();
@@ -725,44 +745,59 @@ namespace Robust.Server
 
         private void Update(FrameEventArgs frameEventArgs)
         {
+            var start = System.Diagnostics.Stopwatch.GetTimestamp();
+            var diagnostics = _logSlowTicks || _measureTickMemory;
+            var allocated = diagnostics ? GC.GetTotalAllocatedBytes() : 0;
+            var paused = diagnostics ? GC.GetTotalPauseDuration() : default;
             ServerCurTick.Set(_time.CurTick.Value);
             ServerCurTime.Set(_time.CurTime.TotalSeconds);
 
             _systemConsole.UpdateTick();
 
-            using (TickUsage.WithLabels("PreEngine").NewTimer())
+            using (new ServerTimer(PreEngineTime))
             {
                 _modLoader.BroadcastUpdate(ModUpdateLevel.PreEngine, frameEventArgs);
             }
 
-            using (TickUsage.WithLabels("NetworkedCVar").NewTimer())
+            using (new ServerTimer(NetworkedCVarTime))
             {
                 _config.TickProcessMessages();
             }
 
-            using (TickUsage.WithLabels("Timers").NewTimer())
+            using (new ServerTimer(TimersTime))
             {
                 _consoleHost.CommandBufferExecute();
                 _timerManager.UpdateTimers(frameEventArgs);
             }
 
-            using (TickUsage.WithLabels("AsyncTasks").NewTimer())
+            using (new ServerTimer(AsyncTasksTime))
             {
                 _taskManager.ProcessPendingTasks();
             }
 
             // Pass Histogram into the IEntityManager.Update so it can do more granular measuring.
+            var beforeSystems = diagnostics ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             _entityManager.TickUpdate(frameEventArgs.DeltaSeconds, noPredictions: false, TickUsage);
+            var afterSystems = diagnostics ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
 
-            using (TickUsage.WithLabels("PostEngine").NewTimer())
+            using (new ServerTimer(PostEngineTime))
             {
                 _modLoader.BroadcastUpdate(ModUpdateLevel.PostEngine, frameEventArgs);
             }
 
-            using (TickUsage.WithLabels("GameState").NewTimer())
+            var beforeState = diagnostics ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            using (new ServerTimer(GameStateTime))
             {
                 _stateManager.SendGameStateUpdate();
             }
+
+            var end = System.Diagnostics.Stopwatch.GetTimestamp();
+            var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(start, end);
+            TickDuration.Observe(elapsed.TotalSeconds);
+            if (elapsed > _time.TickPeriod)
+                TickOverruns.Inc();
+            if (diagnostics)
+                ObserveTick(start, beforeSystems, afterSystems, beforeState, end, allocated, paused);
         }
 
         private void FrameUpdate(FrameEventArgs frameEventArgs)

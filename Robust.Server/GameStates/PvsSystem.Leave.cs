@@ -1,8 +1,6 @@
 using System;
-using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using System.Threading;
-using Prometheus;
+using Robust.Server.DataMetrics;
 using Robust.Shared.Enums;
 using Robust.Shared.Log;
 using Robust.Shared.Network.Messages;
@@ -30,7 +28,7 @@ internal sealed partial class PvsSystem
             return;
         }
 
-        using var _ = Histogram.WithLabels("Process Leave").NewTimer();
+        using var _ = new ServerTimer(LeaveTime);
         _parallelMgr.ProcessNow(_leaveJob, _leaveJob.Count);
     }
 
@@ -48,9 +46,14 @@ internal sealed partial class PvsSystem
 
         var (toTick, lastSent) = session.LastSent.Value;
 
-        foreach (var intPtr in CollectionsMarshal.AsSpan(lastSent))
+        // An identical or longer prefix proves that no entity left the view.
+        if (session.PreviouslySent.TryGetValue(toTick, out var current) && lastSent.IsPrefixOf(current))
+            return;
+
+        var entries = session.DataMemory.GetSpan();
+        foreach (var intPtr in lastSent.Indices)
         {
-            ref var data = ref session.DataMemory.GetRef(intPtr.Index);
+            ref var data = ref entries[intPtr.Index];
             if (data.LastSeen == toTick)
                 continue;
 
@@ -75,11 +78,16 @@ internal sealed partial class PvsSystem
 
         // PVS benchmarks use dummy sessions.
         // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
-        if (session.Session.Status == SessionStatus.InGame && session.Channel != null)
-            _netMan.ServerSendMessage(pvsMessage, session.Channel);
-
-        session.LeftView.Clear();
-        session.LeftViewChunkEntities.Clear();
+        try
+        {
+            if (session.Session.Status == SessionStatus.InGame && session.Channel is not (null or DummyChannel))
+                _netMan.ServerSendMessage(pvsMessage, session.Channel);
+        }
+        finally
+        {
+            session.LeftView.Clear();
+            session.LeftViewChunkEntities.Clear();
+        }
     }
 
     private record struct PvsLeaveJob(PvsSystem _pvs) : IParallelRobustJob

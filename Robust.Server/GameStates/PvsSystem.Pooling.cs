@@ -17,8 +17,8 @@ internal sealed partial class PvsSystem
     /// </summary>
     private const int MaxVisPoolSize = 1024;
 
-    private readonly ObjectPool<List<PvsIndex>> _entDataListPool
-        = new DefaultObjectPool<List<PvsIndex>>(new ListPolicy<PvsIndex>(), MaxVisPoolSize);
+    private readonly ObjectPool<PvsHistoryBuffer> _entDataListPool
+        = new DefaultObjectPool<PvsHistoryBuffer>(new DefaultPooledObjectPolicy<PvsHistoryBuffer>(), MaxVisPoolSize);
 
     private readonly ObjectPool<List<ComponentChange>> _componentChangeListPool
         = new DefaultObjectPool<List<ComponentChange>>(new ListPolicy<ComponentChange>(), MaxVisPoolSize);
@@ -97,6 +97,21 @@ internal sealed partial class PvsSystem
 
     internal void ClearSessionState(PvsSession session)
     {
+        // If a state handler threw, these lists may not have been transferred
+        // to the history and the regular state list yet.
+        if (session.ToSend != null)
+        {
+            _entDataListPool.Return(session.ToSend);
+            session.ToSend = null;
+        }
+
+        if (session.ChunkStates is { Count: > 0 } pending)
+        {
+            foreach (var state in pending)
+                ReturnEntityState(state);
+            pending.Clear();
+        }
+
         foreach (var state in session.States)
         {
             ReturnEntityState(state);

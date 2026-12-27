@@ -1,25 +1,42 @@
-![Robust Toolbox](https://raw.githubusercontent.com/space-wizards/asset-dump/3dd3078e49e3a7e06709a6e0fc6e3223d8d44ca2/robust.png)
+# P-Робаст тулбокс
 
-Robust Toolbox is an engine primarily being developed for [Space Station 14](https://github.com/space-wizards/space-station-14), although we're working on making it usable for both [singleplayer](https://github.com/space-wizards/RobustToolboxTemplateSingleplayer) and [multiplayer](https://github.com/space-wizards/RobustToolboxTemplate) projects.
+Серверная версия [RobustToolbox 300.0.0](https://github.com/space-wizards/RobustToolbox/tree/a97a4da1e194aa801ae52b93830e48af80f16306) для Space Station 14. В ней можно собрать шаттл из нескольких палуб, выбить плитку в полу и проверить, куда упадёт груз. Все палубы движутся как один корпус в общем трёхмерном мире карты.
 
-Use the [content repo](https://github.com/space-wizards/space-station-14) for actual development, even if you're modifying the engine itself.
+**[Руководство по 3D-физике](docs/Physics3D.ru.md)** · [Команды сервера](Robust.Server/Physics3D/Physics3DCommand.cs) · [Настройки](Robust.Server/server_config.toml) · [Условия использования](LICENSE.md)
 
-## Project Links
+## Сборка
 
-[Website](https://spacestation14.io/) | [Discord](https://discord.gg/t2jac3p) | [Forum](https://forum.spacestation14.io/) | [Steam](https://store.steampowered.com/app/1255460/Space_Station_14/) | [Standalone Download](https://spacestation14.io/about/nightlies/)
+Понадобятся Git и .NET SDK 10. Для сборки нужны подмодули, поэтому клонируйте репозиторий вместе с ними.
 
-## Documentation/Wiki
+```sh
+git clone --recurse-submodules https://github.com/paraffin-ss14/P-RobustToolbox.git
+cd P-RobustToolbox
+dotnet build Robust.Server/Robust.Server.csproj -c Release -p:RobustILLink=false
+```
 
-The [wiki](https://docs.spacestation14.io/) has documentation on SS14s content, engine, game design and more. We also have lots of resources for new contributors to the project.
+Сборка сервера появится в `bin/Server`. Для запуска игровой станции потребуются совместимые сборки и ресурсы [игрового контента SS14](https://github.com/space-wizards/space-station-14).
 
-## Contributing
+## Проверка без игровой станции
 
-We are happy to accept contributions from anybody. Get in Discord or IRC if you want to help. We've got a [list of issues](https://github.com/space-wizards/RobustToolbox/issues) that need to be done and anybody can pick them up. Don't be afraid to ask for help either!
+Из корня репозитория запустите [серверный стенд](Tools/ServerPhysics3D). Он создаёт тестовые карты в памяти и выполняет 40 проверок. Среди них падение через пробоину, стыковка, разделение корпуса, видимость палуб и удаление карт.
 
-## Building
+```sh
+dotnet build Tools/ServerPhysics3D/ServerProbe.csproj -c Release -p:RobustILLink=false
+dotnet Tools/ServerPhysics3D/bin/Release/net10.0/Robust.Benchmarks.dll
+```
 
-This repository is the **engine** part of SS14. It's the base engine all SS14 servers will be built on. As such, it does not start on its own: it needs the [content repo](https://github.com/space-wizards/space-station-14). Think of Robust Toolbox as BYOND in the context of Space Station 13.
+Для отдельного нагрузочного прогона добавьте `--load` к последней команде. Он замеряет шаг физики для 1 000, 10 000, 50 000 и 100 000 сфер. Расчёт сети и игровых систем в замеры не входит.
 
-## Legal Info
+## Что изменилось в сервере
 
-See [legal.md](https://github.com/space-wizards/RobustToolbox/blob/master/legal.md) for licenses and copyright.
+* **Видимость и сеть.** В секции `[server_performance]` доступны кэширование данных видимости, компактное хранение истории состояний, групповая обработка удалений, адаптивное сжатие и распределение работы по потокам.
+* **Диагностика.** Отдельно включаются журнал медленных тиков, измерение выделений памяти и сбор метрик нагрузки.
+* **Физика.** Экспериментальная [серверная система](Robust.Server/Physics3D) использует BEPUphysics 2.4.0. Её можно включить через `physics3d.enabled`. По умолчанию она выключена.
+
+Обычные объекты SS14 сохраняют прежнюю 2D-физику. Столкновения в 3D рассчитываются только между подключёнными телами. Клиент получает плоские координаты и угол поворота. Для видимых объектов нужны спрайты игрового контента. Подробности и пример с тремя палубами есть в [руководстве](docs/Physics3D.ru.md).
+
+## Права
+
+© 2026 [Paraffin](https://github.com/paraffin-ss14). Все права на собственные материалы защищены в пределах [применимых лицензий](LICENSE.md).
+
+Права авторов исходного [RobustToolbox](https://github.com/space-wizards/RobustToolbox) и сторонних компонентов сохранены. См. [лицензионные сведения исходного проекта](legal.md).
