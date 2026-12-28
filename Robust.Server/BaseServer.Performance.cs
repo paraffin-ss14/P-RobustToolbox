@@ -42,7 +42,14 @@ internal sealed partial class BaseServer
             return;
 
         var trace = FormattableString.Invariant($"tick={_time.CurTick} elapsedMs={elapsed:F2} preMs={Stopwatch.GetElapsedTime(start,beforeSystems).TotalMilliseconds:F2} systemsMs={Stopwatch.GetElapsedTime(beforeSystems,afterSystems).TotalMilliseconds:F2} postMs={Stopwatch.GetElapsedTime(afterSystems,beforeState).TotalMilliseconds:F2} stateMs={Stopwatch.GetElapsedTime(beforeState,end).TotalMilliseconds:F2} bytes={bytes} gcMs={gc.TotalMilliseconds:F2} players={_playerManager.PlayerCount} entities={_entityManager.EntityCount}");
-        SlowTicks.Record(trace);
+        var gcDetail = "";
+        if (gc.TotalMilliseconds >= 10)
+        {
+            // The latest completed GC may cover more than this individual tick.
+            var last = GC.GetGCMemoryInfo();
+            gcDetail = FormattableString.Invariant($" lastGc={last.Index} generation={last.Generation} compacted={last.Compacted} concurrent={last.Concurrent} heapBytes={last.HeapSizeBytes} fragmentedBytes={last.FragmentedBytes} promotedBytes={last.PromotedBytes} pinned={last.PinnedObjectsCount}");
+        }
+        SlowTicks.Record(trace + gcDetail);
         if (_lastSlowLog != 0 && Stopwatch.GetElapsedTime(_lastSlowLog, end).TotalSeconds < 5)
         {
             _suppressedSlowTicks++;
@@ -56,7 +63,7 @@ internal sealed partial class BaseServer
                         $"systems={Stopwatch.GetElapsedTime(beforeSystems, afterSystems).TotalMilliseconds:F2}ms " +
                         $"post={Stopwatch.GetElapsedTime(afterSystems, beforeState).TotalMilliseconds:F2}ms " +
                         $"state={Stopwatch.GetElapsedTime(beforeState, end).TotalMilliseconds:F2}ms " +
-                        $"processBytes={bytes} gcPause={gc.TotalMilliseconds:F2}ms suppressed={_suppressedSlowTicks}");
+                        $"processBytes={bytes} gcPause={gc.TotalMilliseconds:F2}ms suppressed={_suppressedSlowTicks}{gcDetail}");
         _suppressedSlowTicks = 0;
     }
 }

@@ -22,6 +22,7 @@ public sealed partial class DeckLayout
         internal static readonly nint ShareFn;
         internal static readonly nint BatchFn;
         internal static readonly nint PathFn;
+        internal static readonly nint HullFn;
         private static int _faulted;
         private static long _calls;
         private static long _pieces;
@@ -54,6 +55,8 @@ public sealed partial class DeckLayout
                     PathFn = path;
                     ShareFn = share;
                     BatchFn = batch;
+                    // Older modules still provide the other kernels.
+                    NativeLibrary.TryGetExport(lib, "p_hull_pairs_v1", out HullFn);
                     return;
                 }
                 NativeLibrary.Free(lib);

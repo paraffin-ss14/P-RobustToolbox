@@ -7,6 +7,7 @@ namespace Robust.Server.Configuration;
 internal static class ServerPerformanceCVars
 {
     private const CVar Flags = CVar.SERVERONLY;
+    public static readonly CVarDef<int> InitialStatesPerTick = CVarDef.Create("server_performance.initial_states_per_tick", 0, Flags);
     public static readonly CVarDef<bool> TransformCache = CVarDef.Create("server_performance.pvs_component_cache", false, Flags);
     public static readonly CVarDef<bool> CompactHistory = CVarDef.Create("server_performance.pvs_compact_history", false, Flags);
     public static readonly CVarDef<bool> DenseChunks = CVarDef.Create("server_performance.pvs_dense_chunks", false, Flags);

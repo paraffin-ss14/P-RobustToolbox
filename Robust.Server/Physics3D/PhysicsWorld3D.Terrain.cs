@@ -52,6 +52,9 @@ public sealed partial class PhysicsWorld3D
         public int RegionCount => _regions.Count;
         public int ShapeCount { get; private set; }
         private static long _parallelRegions;
+        private readonly List<Region> _preparation = new();
+        private Action<int>? _prepare;
+        private void PrepareRegion(int index) => _preparation[index].Layout.PrepareBoxes();
         public static long ParallelRegions => Interlocked.Read(ref _parallelRegions);
         private static readonly ParallelOptions Options = new()
         {
@@ -93,19 +96,25 @@ public sealed partial class PhysicsWorld3D
             var changed = _dirty.Count;
             if (changed >= 8 && Options.MaxDegreeOfParallelism > 1)
             {
-                var work = new Region[changed];
-                var index = 0;
+                _preparation.EnsureCapacity(changed);
                 var cells = 0;
                 foreach (var key in _dirty)
                 {
                     var r = _regions[key];
-                    work[index++] = r;
+                    _preparation.Add(r);
                     cells += r.Layout.Count;
                 }
-                if (cells >= 1024)
+                try
                 {
-                    Parallel.For(0, work.Length, Options, i => work[i].Layout.PrepareBoxes());
-                    Interlocked.Add(ref _parallelRegions, changed);
+                    if (cells >= 1024)
+                    {
+                        Parallel.For(0, changed, Options, _prepare ??= PrepareRegion);
+                        Interlocked.Add(ref _parallelRegions, changed);
+                    }
+                }
+                finally
+                {
+                    _preparation.Clear();
                 }
             }
 

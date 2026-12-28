@@ -111,7 +111,14 @@ internal static class ServerScenarios
             var ptr = entities.GetComponent<MetaDataComponent>(target).PvsData;
             return pvs.PlayerData[sessions[viewer]].DataMemory.GetRef(ptr.Index).LastSeen == clock.CurTick-1;
         }
-        for(var i=0;i<12;i++) Send();
+        config.SetCVar("server_performance.initial_states_per_tick", 1);
+        for (var i = 0; i < 4; i++)
+        {
+            Send();
+            check(pvs.PlayerData.Count == i+1 && Sees(0,ship), $"join wave {i+1} keeps the first session current");
+        }
+        config.SetCVar("server_performance.initial_states_per_tick", 0);
+        for(var i=0;i<8;i++) Send();
         check(!Sees(0,ball) && Sees(1,ball) && Sees(0,ship) && Sees(1,ship),"vertical PVS selects visible bodies and keeps common hull");
         check(Sees(1,sign) && Sees(1,child) && !Sees(0,child),"mounted visual and children inherit deck");
         physics.EditHull(ship,[new DeckCell(2,2,1,DeckTile.Empty)]);

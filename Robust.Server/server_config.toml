@@ -106,6 +106,8 @@ hub_urls = "https://hub.spacestation14.com/"
 # pvs_component_cache = false
 # pvs_view_cache = false
 # pvs_compact_history = false
+# Limit first network snapshots per tick. 0 admits all sessions immediately.
+# initial_states_per_tick = 0
 # pvs_dense_chunks = false
 # pvs_batch_deletions = false
 # adaptive_parallelism = false

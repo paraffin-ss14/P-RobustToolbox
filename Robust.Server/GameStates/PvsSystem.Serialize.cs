@@ -118,12 +118,10 @@ internal sealed partial class PvsSystem
             // Only publish complete states to the send job.
             if (data.Session.Channel is not DummyChannel || Observers.Count > 0)
             {
-                var buffer = data.GetStateBuffer();
                 // When many players join together, the first few serializations
                 // give a size hint. Do not copy or reuse another player's bytes.
                 var initial = data.FromTick == GameTick.Zero && _sessions.Length >= 8;
-                if (initial && buffer.Capacity == 0)
-                    buffer.Capacity = _initialStateCapacity;
+                var buffer = data.GetStateBuffer(initial ? _initialStateCapacity : 0);
                 if (start != 0)
                     start = Stopwatch.GetTimestamp();
                 _serializer.SerializeDirect(buffer, state);

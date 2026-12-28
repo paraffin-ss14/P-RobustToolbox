@@ -117,6 +117,11 @@ internal sealed partial class PvsSystem : EntitySystem
     /// </summary>
     private PvsSession[] _sessions = default!;
 
+    private readonly InitialStateQueue<ICommonSession> _initialStates = new();
+    private int _initialStatesPerTick;
+    private static readonly Gauge JoinBacklog = Metrics.CreateGauge(
+        "robust_server_initial_states_waiting", "In-game sessions awaiting their first state.");
+
     private bool _compactHistory;
     private bool _denseChunks;
     private bool _async;
@@ -175,6 +180,8 @@ internal sealed partial class PvsSystem : EntitySystem
         EntityManager.AfterEntityFlush += AfterEntityFlush;
         EntityManager.BeforeEntityTerminating += OnEntityTerminating;
 
+        Subs.CVar(_configManager, ServerPerformanceCVars.InitialStatesPerTick,
+            v => _initialStatesPerTick = Math.Max(0, v), true);
         Subs.CVar(_configManager, CVars.NetPVS, SetPvs, true);
         Subs.CVar(_configManager, CVars.NetMaxUpdateRange, OnViewsizeChanged, true);
         Subs.CVar(_configManager, CVars.NetPvsPriorityRange, OnPriorityRangeChanged, true);
@@ -219,6 +226,8 @@ internal sealed partial class PvsSystem : EntitySystem
         _serverGameStateManager.ClientAck -= OnClientAck;
         _serverGameStateManager.ClientRequestFull -= OnClientRequestFull;
 
+        _initialStates.Clear();
+        JoinBacklog.Set(0);
         ClearPvsData();
         ShutdownDirty();
         _getStateHandlers = null;
@@ -240,7 +249,12 @@ internal sealed partial class PvsSystem : EntitySystem
         ProcessDisconnections();
 
         // Ensure each session has a PvsSession entry before starting any parallel jobs.
-        CacheSessionData(players);
+        if (!ReuseActiveSessions(players))
+        {
+            var selected = _initialStates.Select(players, PlayerData, _initialStatesPerTick);
+            JoinBacklog.Set(_initialStates.Count);
+            CacheSessionData(selected);
+        }
 
         // Get visible chunks, and update any dirty chunks.
         BeforeSerializeStates();
@@ -520,6 +534,8 @@ internal sealed partial class PvsSystem : EntitySystem
             {
                 ClearSendHistory(pvsSession);
                 FreeSessionDataMemory(pvsSession);
+                // A session object can re-enter after a disconnection.
+                _snapshotInvalid = true;
             }
         }
         _disconnected.Clear();
@@ -545,8 +561,22 @@ internal sealed partial class PvsSystem : EntitySystem
         _deletionTask = null;
     }
 
+    private bool _snapshotInvalid;
+
+    private bool ReuseActiveSessions(ReadOnlySpan<ICommonSession> players)
+    {
+        if (_snapshotInvalid || _initialStates.Count != 0 || _sessions == null || _sessions.Length != players.Length)
+            return false;
+        // A stable snapshot requires neither dictionary lookups nor queue maintenance.
+        for (var i = 0; i < players.Length; i++)
+            if (!ReferenceEquals(_sessions[i].Session, players[i]))
+                return false;
+        return true;
+    }
+
     internal void CacheSessionData(ReadOnlySpan<ICommonSession> players)
     {
+        _snapshotInvalid = false;
         Array.Resize(ref _sessions, players.Length);
         for (var i = 0; i < players.Length; i++)
         {

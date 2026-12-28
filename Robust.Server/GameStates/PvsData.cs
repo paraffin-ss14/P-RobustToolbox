@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using Microsoft.Extensions.ObjectPool;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Robust.Shared.Collections;
@@ -179,14 +180,41 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
     /// </summary>
     private MemoryStream _stateBuffer = new();
 
+    // Reuse oversized startup buffers across successive join waves. Only the
+    // session owns a rented stream until the previous send job has completed.
+    private sealed class SnapshotPolicy : PooledObjectPolicy<MemoryStream>
+    {
+        public override MemoryStream Create() => new();
+
+        public override bool Return(MemoryStream stream)
+        {
+            if (stream.Capacity <= MaxIdleStateBuffer || stream.Capacity > 2 * 1024 * 1024)
+                return false;
+            stream.SetLength(0);
+            return true;
+        }
+    }
+
+    private static readonly DefaultObjectPool<MemoryStream> Snapshots = new(new SnapshotPolicy(), 16);
+
     /// <summary>
     /// Get an empty stream to serialize the next state into. The previous state must have been sent already.
     /// </summary>
-    public MemoryStream GetStateBuffer()
+    public MemoryStream GetStateBuffer(int hint = 0)
     {
-        // Get a new one so we don't inflate memory forever.
         if (_stateBuffer.Capacity > MaxIdleStateBuffer && _stateBuffer.Length <= MaxIdleStateBuffer)
+        {
+            Snapshots.Return(_stateBuffer);
             _stateBuffer = new MemoryStream();
+        }
+
+        if (_stateBuffer.Capacity == 0 && hint > 0)
+        {
+            if (hint > MaxIdleStateBuffer)
+                _stateBuffer = Snapshots.Get();
+            if (_stateBuffer.Capacity < hint)
+                _stateBuffer.Capacity = hint;
+        }
 
         _stateBuffer.SetLength(0);
         return _stateBuffer;

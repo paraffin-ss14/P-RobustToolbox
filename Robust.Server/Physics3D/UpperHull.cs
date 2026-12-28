@@ -6,7 +6,7 @@ namespace Robust.Server.Physics3D;
 
 /// <summary>Upper deck volumes projected onto their exterior SS14 grid's yaw and position.
 /// The regular two-dimensional solver owns all contacts between base grids.</summary>
-public sealed class UpperHull
+public sealed partial class UpperHull
 {
     private readonly List<HullBox> _boxes = new();
     public float Radius { get; private set; }
@@ -16,6 +16,7 @@ public sealed class UpperHull
     public void Rebuild(PhysicsWorld3D.DeckTerrain terrain)
     {
         terrain.CopyUpperBoxes(_boxes);
+        IndexSections();
         Radius = Mass = 0;
         foreach (var b in _boxes)
         {
@@ -49,26 +50,37 @@ public sealed class UpperHull
 
     // Swept separating axes for yaw-only boxes. Test the Z interval first. Rotation
     // is linearized at each box centre over this single server step.
-    public static bool Contact(UpperHull a, Pose pa, UpperHull b, Pose pb, float dt, out Hit hit)
+    private static bool Narrow(UpperHull a, Pose pa, Axes ra, UpperHull b, Pose pb, Axes rb, float dt,
+        ReadOnlySpan<Sweep> left, ReadOnlySpan<Sweep> right, ReadOnlySpan<byte> pairs, out Hit hit)
     {
         hit = default;
-        if (a.Count == 0 || b.Count == 0 || !float.IsFinite(dt) || dt < 0)
-            return false;
-        var reach = a.Radius + b.Radius +
-            (VelocityAt(pa, pa.Origin) - VelocityAt(pb, pb.Origin)).Length() * dt;
-        if (Vector2.DistanceSquared(pa.Origin, pb.Origin) > reach * reach)
-            return false;
-
-        var ra = Axes.From(pa.Yaw);
-        var rb = Axes.From(pb.Yaw);
         ReadOnlySpan<Vector2> axes = [ra.X, ra.Y, rb.X, rb.Y];
         var found = false;
-        foreach (var x in a._boxes)
+        var section = 0;
+        for (var i = 0; i < a.Count; i++)
         {
+            if (i == a._sections[section].End)
+                section++;
+            var x = a._boxes[i];
             var cx = ra.Locate(x, pa.Origin);
             var vx = VelocityAt(pa, cx);
-            foreach (var y in b._boxes)
+            var group = 0;
+            var next = 0;
+            for (var j = 0; j < b.Count; j++)
             {
+                if (!left.IsEmpty && j == next)
+                {
+                    var keep = pairs.IsEmpty
+                        ? left[section].Touches(right[group])
+                        : pairs[section * right.Length + group] != 0;
+                    next = b._sections[group++].End;
+                    if (!keep)
+                    {
+                        j = next - 1;
+                        continue;
+                    }
+                }
+                var y = b._boxes[j];
                 if (Math.Abs(x.Center.Z - y.Center.Z) + .0001f >= (x.Size.Z + y.Size.Z) * .5f)
                     continue;
                 var cy = rb.Locate(y, pb.Origin);
